@@ -94,7 +94,7 @@ const createParent = async (req, res) => {
 // @access  Private (Principal)
 const getParents = async (req, res) => {
   try {
-    let parents = await User.find({ role: "parent" }).populate("children", "name studentId email");
+    let parents = await User.find({ role: "parent" }).populate("children", "name studentId grNumber email phone mobileNumber");
     
     if (req.user.role === "teacher") {
       const Class = require("../models/Class");
