@@ -1,5 +1,5 @@
-const User = require("../models/User");
-const Settings = require("../models/Settings");
+const bcrypt = require("bcryptjs");
+const { prisma } = require("../config/prisma");
 
 // @desc    Get dashboard statistics
 // @route   GET /api/super-admin/dashboard
@@ -7,13 +7,13 @@ const Settings = require("../models/Settings");
 const getDashboardStats = async (req, res) => {
   try {
     const roles = ["student", "teacher", "principal", "parent"];
-    
-    const countPromises = roles.map(role => 
-      User.countDocuments({ role: role, status: { $ne: "blocked" } })
+
+    const countPromises = roles.map((role) =>
+      prisma.user.count({ where: { role, status: { not: "blocked" } } })
     );
 
     const counts = await Promise.all(countPromises);
-    
+
     const stats = {
       student: counts[0],
       teacher: counts[1],
@@ -23,14 +23,14 @@ const getDashboardStats = async (req, res) => {
 
     const totalRegistered = counts.reduce((a, b) => a + b, 0);
 
-    let settings = await Settings.findOne();
+    const settings = await prisma.settings.findFirst();
     const amounts = settings?.calculatorAmounts || { student: 0, teacher: 0, principal: 0, parent: 0 };
-    
+
     const totals = {
       student: stats.student * (amounts.student || 0),
       teacher: stats.teacher * (amounts.teacher || 0),
       principal: stats.principal * (amounts.principal || 0),
-      parent: stats.parent * (amounts.parent || 0)
+      parent: stats.parent * (amounts.parent || 0),
     };
 
     const grandTotal = totals.student + totals.teacher + totals.principal + totals.parent;
@@ -40,7 +40,7 @@ const getDashboardStats = async (req, res) => {
       stats,
       totalRegistered,
       grandTotal,
-      lastUpdated: new Date()
+      lastUpdated: new Date(),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -53,13 +53,13 @@ const getDashboardStats = async (req, res) => {
 const getAccountCounts = async (req, res) => {
   try {
     const roles = ["student", "teacher", "principal", "parent"];
-    
-    const countPromises = roles.map(role => 
-      User.countDocuments({ role: role, status: { $ne: "blocked" } })
+
+    const countPromises = roles.map((role) =>
+      prisma.user.count({ where: { role, status: { not: "blocked" } } })
     );
 
     const counts = await Promise.all(countPromises);
-    
+
     const stats = {
       student: counts[0],
       teacher: counts[1],
@@ -81,21 +81,21 @@ const getAccountCounts = async (req, res) => {
 // @access  Private/SuperAdmin
 const getCalculatorAmounts = async (req, res) => {
   try {
-    let settings = await Settings.findOne();
-    
+    let settings = await prisma.settings.findFirst();
+
     if (!settings) {
-      settings = await Settings.create({});
+      settings = await prisma.settings.create({ data: {} });
     }
 
     // Get current counts to return calculation
     const roles = ["student", "teacher", "principal", "parent"];
-    
-    const countPromises = roles.map(role => 
-      User.countDocuments({ role: role, status: { $ne: "blocked" } })
+
+    const countPromises = roles.map((role) =>
+      prisma.user.count({ where: { role, status: { not: "blocked" } } })
     );
 
     const counts = await Promise.all(countPromises);
-    
+
     const stats = {
       student: counts[0],
       teacher: counts[1],
@@ -109,7 +109,7 @@ const getCalculatorAmounts = async (req, res) => {
       student: stats.student * (amounts.student || 0),
       teacher: stats.teacher * (amounts.teacher || 0),
       principal: stats.principal * (amounts.principal || 0),
-      parent: stats.parent * (amounts.parent || 0)
+      parent: stats.parent * (amounts.parent || 0),
     };
 
     const grandTotal = totals.student + totals.teacher + totals.principal + totals.parent;
@@ -121,7 +121,7 @@ const getCalculatorAmounts = async (req, res) => {
       totals,
       grandTotal,
       updatedBy: settings.updatedBy,
-      updatedAt: settings.updatedAt
+      updatedAt: settings.updatedAt,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -134,37 +134,58 @@ const getCalculatorAmounts = async (req, res) => {
 const updateCalculatorAmounts = async (req, res) => {
   try {
     const { student, teacher, principal, parent } = req.body;
-    
+
     // Validate inputs
-    if (student < 0 || teacher < 0 || principal < 0 || parent < 0 || 
-        isNaN(student) || isNaN(teacher) || isNaN(principal) || isNaN(parent) ||
-        !isFinite(student) || !isFinite(teacher) || !isFinite(principal) || !isFinite(parent)) {
+    if (
+      student < 0 ||
+      teacher < 0 ||
+      principal < 0 ||
+      parent < 0 ||
+      isNaN(student) ||
+      isNaN(teacher) ||
+      isNaN(principal) ||
+      isNaN(parent) ||
+      !isFinite(student) ||
+      !isFinite(teacher) ||
+      !isFinite(principal) ||
+      !isFinite(parent)
+    ) {
       return res.status(400).json({ success: false, message: "Invalid amounts" });
     }
 
-    let settings = await Settings.findOne();
-    
-    if (!settings) {
-      settings = new Settings({});
-    }
-
-    settings.calculatorAmounts = {
+    const calculatorAmounts = {
       student: Number(student),
       teacher: Number(teacher),
       principal: Number(principal),
-      parent: Number(parent)
+      parent: Number(parent),
     };
-    settings.updatedBy = req.user._id;
 
-    await settings.save();
+    let settings = await prisma.settings.findFirst();
+
+    if (!settings) {
+      settings = await prisma.settings.create({
+        data: {
+          calculatorAmounts,
+          updatedBy: req.user.id,
+        },
+      });
+    } else {
+      settings = await prisma.settings.update({
+        where: { id: settings.id },
+        data: {
+          calculatorAmounts,
+          updatedBy: req.user.id,
+        },
+      });
+    }
 
     // Recalculate
     const roles = ["student", "teacher", "principal", "parent"];
-    const countPromises = roles.map(role => 
-      User.countDocuments({ role: role, status: { $ne: "blocked" } })
+    const countPromises = roles.map((role) =>
+      prisma.user.count({ where: { role, status: { not: "blocked" } } })
     );
     const countsArray = await Promise.all(countPromises);
-    
+
     const counts = {
       student: countsArray[0],
       teacher: countsArray[1],
@@ -172,23 +193,24 @@ const updateCalculatorAmounts = async (req, res) => {
       parent: countsArray[3],
     };
 
+    const amounts = settings.calculatorAmounts;
     const totals = {
-      student: counts.student * settings.calculatorAmounts.student,
-      teacher: counts.teacher * settings.calculatorAmounts.teacher,
-      principal: counts.principal * settings.calculatorAmounts.principal,
-      parent: counts.parent * settings.calculatorAmounts.parent
+      student: counts.student * amounts.student,
+      teacher: counts.teacher * amounts.teacher,
+      principal: counts.principal * amounts.principal,
+      parent: counts.parent * amounts.parent,
     };
 
     const grandTotal = totals.student + totals.teacher + totals.principal + totals.parent;
 
     res.json({
       success: true,
-      amounts: settings.calculatorAmounts,
+      amounts,
       counts,
       totals,
       grandTotal,
       updatedBy: settings.updatedBy,
-      updatedAt: settings.updatedAt
+      updatedAt: settings.updatedAt,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -202,31 +224,36 @@ const createPrincipal = async (req, res) => {
   try {
     const { name, email, password, phone } = req.body;
 
-    const userExists = await User.findOne({ email });
+    const userExists = email ? await prisma.user.findUnique({ where: { email } }) : null;
     if (userExists) {
       return res.status(400).json({ success: false, message: "User already exists with this email" });
     }
 
-    const principal = await User.create({
-      name,
-      email,
-      password,
-      phone,
-      role: "principal",
-      status: "active",
-      createdBy: req.user._id,
-      createdByRole: "superadmin"
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(password, salt);
+
+    const principal = await prisma.user.create({
+      data: {
+        name,
+        email,
+        password: hashedPassword,
+        phone,
+        role: "principal",
+        status: "active",
+        createdBy: req.user.id,
+        createdByRole: "superadmin",
+      },
     });
 
     res.status(201).json({
       success: true,
       message: "Principal account created successfully",
       data: {
-        id: principal._id,
+        id: principal.id,
         name: principal.name,
         email: principal.email,
-        status: principal.status
-      }
+        status: principal.status,
+      },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -238,13 +265,23 @@ const createPrincipal = async (req, res) => {
 // @access  Private/SuperAdmin
 const getPrincipals = async (req, res) => {
   try {
-    const principals = await User.find({ role: "principal" })
-      .select("-password")
-      .populate("createdBy", "name email");
+    const principals = await prisma.user.findMany({
+      where: { role: "principal" },
+      include: {
+        creator: {
+          select: { id: true, name: true, email: true },
+        },
+      },
+    });
+
+    const formatted = principals.map(({ password, creator, ...rest }) => ({
+      ...rest,
+      createdBy: creator || rest.createdBy,
+    }));
 
     res.json({
       success: true,
-      data: principals
+      data: formatted,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -256,19 +293,25 @@ const getPrincipals = async (req, res) => {
 // @access  Private/SuperAdmin
 const activatePrincipal = async (req, res) => {
   try {
-    const principal = await User.findOne({ _id: req.params.id, role: "principal" });
-    if (!principal) {
+    const existing = await prisma.user.findFirst({
+      where: { id: req.params.id, role: "principal" },
+    });
+    if (!existing) {
       return res.status(404).json({ success: false, message: "Principal not found" });
     }
 
-    principal.status = "active";
-    principal.sessionVersion = (principal.sessionVersion || 1) + 1; // invalidate old sessions just in case
-    await principal.save();
+    const principal = await prisma.user.update({
+      where: { id: existing.id },
+      data: {
+        status: "active",
+        sessionVersion: (existing.sessionVersion || 1) + 1, // invalidate old sessions just in case
+      },
+    });
 
     res.json({
       success: true,
       message: "Principal account activated successfully",
-      data: principal
+      data: principal,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -280,19 +323,25 @@ const activatePrincipal = async (req, res) => {
 // @access  Private/SuperAdmin
 const deactivatePrincipal = async (req, res) => {
   try {
-    const principal = await User.findOne({ _id: req.params.id, role: "principal" });
-    if (!principal) {
+    const existing = await prisma.user.findFirst({
+      where: { id: req.params.id, role: "principal" },
+    });
+    if (!existing) {
       return res.status(404).json({ success: false, message: "Principal not found" });
     }
 
-    principal.status = "inactive";
-    principal.sessionVersion = (principal.sessionVersion || 1) + 1; // invalidate active sessions
-    await principal.save();
+    const principal = await prisma.user.update({
+      where: { id: existing.id },
+      data: {
+        status: "inactive",
+        sessionVersion: (existing.sessionVersion || 1) + 1, // invalidate active sessions
+      },
+    });
 
     res.json({
       success: true,
       message: "Principal account deactivated successfully",
-      data: principal
+      data: principal,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -305,33 +354,43 @@ const deactivatePrincipal = async (req, res) => {
 const resetPrincipalPassword = async (req, res) => {
   try {
     const { newPassword } = req.body;
-    
+
     if (!newPassword || newPassword.length < 8) {
       return res.status(400).json({ success: false, message: "Password must be at least 8 characters long." });
     }
 
-    const principal = await User.findOne({ _id: req.params.id, role: "principal" });
+    const principal = await prisma.user.findFirst({
+      where: { id: req.params.id, role: "principal" },
+    });
     if (!principal) {
       return res.status(404).json({ success: false, message: "Principal not found" });
     }
 
-    principal.password = newPassword;
-    principal.mustChangePassword = true;
-    principal.sessionVersion = (principal.sessionVersion || 1) + 1; // force logout
-    await principal.save();
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    const SecurityEvent = require("../models/SecurityEvent");
-    await SecurityEvent.create({
-      actorId: req.user._id,
-      targetId: principal._id,
-      eventType: "password_reset",
-      ipAddress: req.ip,
-      userAgent: req.headers["user-agent"]
+    await prisma.user.update({
+      where: { id: principal.id },
+      data: {
+        password: hashedPassword,
+        mustChangePassword: true,
+        sessionVersion: (principal.sessionVersion || 1) + 1, // force logout
+      },
+    });
+
+    await prisma.securityEvent.create({
+      data: {
+        actorId: req.user.id,
+        targetId: principal.id,
+        eventType: "password_reset",
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"],
+      },
     });
 
     res.json({
       success: true,
-      message: "Principal password reset successfully"
+      message: "Principal password reset successfully",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -347,5 +406,5 @@ module.exports = {
   getPrincipals,
   activatePrincipal,
   deactivatePrincipal,
-  resetPrincipalPassword
+  resetPrincipalPassword,
 };

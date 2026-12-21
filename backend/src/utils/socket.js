@@ -1,15 +1,15 @@
 const socketIo = require("socket.io");
 const jwt = require("jsonwebtoken");
-const User = require("../models/User");
+const { prisma } = require("../config/prisma");
 
 let io;
 
 const initSocket = (server) => {
   io = socketIo(server, {
     cors: {
-      origin: "*", // allow frontend access
-      methods: ["GET", "POST"]
-    }
+      origin: "*",
+      methods: ["GET", "POST"],
+    },
   });
 
   io.use(async (socket, next) => {
@@ -19,11 +19,15 @@ const initSocket = (server) => {
         return next(new Error("Authentication error: No token provided"));
       }
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      const user = await User.findById(decoded.userId).select("-password");
+      const user = await prisma.user.findUnique({
+        where: { id: decoded.userId },
+      });
       if (!user) {
         return next(new Error("Authentication error: User not found"));
       }
-      socket.user = user;
+      const { password, ...safeUser } = user;
+      safeUser._id = safeUser.id;
+      socket.user = safeUser;
       next();
     } catch (err) {
       return next(new Error("Authentication error: Invalid token"));
@@ -31,44 +35,43 @@ const initSocket = (server) => {
   });
 
   io.on("connection", (socket) => {
-    console.log(`User connected: ${socket.user.name} (${socket.user._id})`);
-    
-    // Join a private room unique to this user
-    socket.join(`user:${socket.user._id}`);
+    console.log(`User connected: ${socket.user.name} (${socket.user.id})`);
 
-    // Join a role-based room for broadcasts (like motivational quotes)
+    socket.join(`user:${socket.user.id}`);
     socket.join(`role:${socket.user.role}`);
 
-    // Join a specific entity chat room
     socket.on("join_room", async (roomId) => {
       try {
         if (roomId.startsWith("class_")) {
           const classId = roomId.split("_")[1];
-          const Class = require("../models/Class");
-          const classDoc = await Class.findById(classId);
+          const classDoc = await prisma.class.findUnique({
+            where: { id: classId },
+            include: { students: { select: { id: true } } },
+          });
           if (!classDoc) return socket.emit("error", "Class not found");
 
           let authorized = false;
           if (socket.user.role === "principal") {
             authorized = true;
           } else if (socket.user.role === "student") {
-            if (classDoc.students.includes(socket.user._id)) {
+            if (classDoc.students.some((s) => s.id === socket.user.id)) {
               authorized = true;
             }
           } else if (socket.user.role === "teacher") {
-            if (classDoc.teacherId && classDoc.teacherId.toString() === socket.user._id.toString()) {
+            if (classDoc.teacherId && classDoc.teacherId === socket.user.id) {
               authorized = true;
             } else {
-              const TeacherAssignment = require("../models/TeacherAssignment");
-              const Standard = require("../models/Standard");
-              const Section = require("../models/Section");
-              const standard = await Standard.findOne({ name: classDoc.standard });
-              const section = await Section.findOne({ name: classDoc.section });
+              const standard = await prisma.standard.findFirst({ where: { name: classDoc.standard } });
+              const section = standard
+                ? await prisma.section.findFirst({ where: { name: classDoc.section, standardId: standard.id } })
+                : null;
               if (standard && section) {
-                const assignment = await TeacherAssignment.findOne({
-                  teacherId: socket.user._id,
-                  standardId: standard._id,
-                  sectionId: section._id
+                const assignment = await prisma.teacherAssignment.findFirst({
+                  where: {
+                    teacherId: socket.user.id,
+                    standardId: standard.id,
+                    sectionId: section.id,
+                  },
                 });
                 if (assignment) authorized = true;
               }
@@ -79,7 +82,7 @@ const initSocket = (server) => {
             return socket.emit("error", "Not authorized to join this room");
           }
         }
-        
+
         socket.join(roomId);
         console.log(`User ${socket.user.name} joined room: ${roomId}`);
       } catch (err) {
@@ -87,30 +90,27 @@ const initSocket = (server) => {
       }
     });
 
-    // Handle sending message
     socket.on("send_message", async (data) => {
       try {
         const { roomId, text } = data;
-        
-        // Ensure the user is actually in the room (socket.io rooms)
         if (!socket.rooms.has(roomId)) {
           return socket.emit("error", "You must join the room first");
         }
-        
-        const Message = require("../models/Message");
-        
-        const newMessage = await Message.create({
-          roomId,
-          senderId: socket.user._id,
-          senderName: socket.user.name,
-          senderRole: socket.user.role,
-          text
+
+        const newMessage = await prisma.message.create({
+          data: {
+            roomId,
+            senderId: socket.user.id,
+            senderName: socket.user.name,
+            senderRole: socket.user.role,
+            text,
+          },
         });
 
-        // Broadcast to everyone in the room (including sender to confirm)
-        io.to(roomId).emit("receive_message", newMessage);
-      } catch (error) {
-        console.error("Error saving message:", error);
+        io.to(roomId).emit("receive_message", { ...newMessage, _id: newMessage.id });
+      } catch (err) {
+        console.error("Send message error:", err);
+        socket.emit("error", "Failed to send message");
       }
     });
 
@@ -118,16 +118,21 @@ const initSocket = (server) => {
       console.log(`User disconnected: ${socket.user.name}`);
     });
   });
+
+  return io;
 };
 
 const getIo = () => {
   if (!io) {
+    if (process.env.NODE_ENV === "test") {
+      return {
+        to: () => ({ emit: () => {} }),
+        emit: () => {},
+      };
+    }
     throw new Error("Socket.io not initialized!");
   }
   return io;
 };
 
-module.exports = {
-  initSocket,
-  getIo
-};
+module.exports = { initSocket, getIo };

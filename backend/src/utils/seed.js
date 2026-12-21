@@ -1,4 +1,5 @@
-const User = require("../models/User");
+const bcrypt = require("bcryptjs");
+const { prisma } = require("../config/prisma");
 
 const seedPrincipal = async () => {
   try {
@@ -10,16 +11,19 @@ const seedPrincipal = async () => {
       return;
     }
 
-    const principalExists = await User.findOne({ email });
-    const anyPrincipalExists = await User.findOne({ role: "principal" });
+    const principalExists = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
+    const anyPrincipalExists = await prisma.user.findFirst({ where: { role: "principal" } });
 
     if (!principalExists && !anyPrincipalExists) {
-      const principal = await User.create({
-        name: "School Principal",
-        email: email,
-        password: password,
-        role: "principal",
-        status: "active",
+      const hashedPassword = await bcrypt.hash(password, 10);
+      const principal = await prisma.user.create({
+        data: {
+          name: "School Principal",
+          email: email.toLowerCase(),
+          password: hashedPassword,
+          role: "principal",
+          status: "active",
+        },
       });
       console.log(`Principal user created: ${principal.email}`);
     } else {
@@ -40,16 +44,19 @@ const seedSuperAdmin = async () => {
       return;
     }
 
-    const superAdminExists = await User.findOne({ email });
-    const anySuperAdminExists = await User.findOne({ role: "superadmin" });
+    const superAdminExists = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
+    const anySuperAdminExists = await prisma.user.findFirst({ where: { role: "superadmin" } });
 
     if (!superAdminExists && !anySuperAdminExists) {
-      const superAdmin = await User.create({
-        name: "Super Admin",
-        email: email,
-        password: password,
-        role: "superadmin",
-        status: "active",
+      const hashedPassword = await bcrypt.hash(password, 10);
+      const superAdmin = await prisma.user.create({
+        data: {
+          name: "Super Admin",
+          email: email.toLowerCase(),
+          password: hashedPassword,
+          role: "superadmin",
+          status: "active",
+        },
       });
       console.log(`Super Admin user created: ${superAdmin.email}`);
     } else {

@@ -1,22 +1,23 @@
-const AiIntervention = require("../models/AiIntervention");
-const User = require("../models/User");
-const ExamMark = require("../models/ExamMark");
-const Attendance = require("../models/Attendance");
-const Notification = require("../models/Notification");
+const { prisma } = require("../config/prisma");
 const openRouterService = require("../services/openRouterService");
 
 // Helper to fetch latest metrics
 const fetchLatestMetrics = async (studentId) => {
-  const examMarks = await ExamMark.find({ studentId }).populate("subjectId", "name");
-  const attendance = await Attendance.find({ studentId });
-  
+  const [examMarks, attendance] = await Promise.all([
+    prisma.examMark.findMany({
+      where: { studentId },
+      include: { subject: { select: { id: true, name: true } } }
+    }),
+    prisma.attendance.findMany({ where: { studentId } })
+  ]);
+
   const validMarks = examMarks.filter(m => m.marksObtained != null && !m.isAbsent);
   const subjectMarks = {};
   validMarks.forEach(m => {
-    if (m.subjectId) {
-      if (!subjectMarks[m.subjectId.name]) subjectMarks[m.subjectId.name] = { total: 0, count: 0 };
-      subjectMarks[m.subjectId.name].total += m.marksObtained;
-      subjectMarks[m.subjectId.name].count += 1;
+    if (m.subject) {
+      if (!subjectMarks[m.subject.name]) subjectMarks[m.subject.name] = { total: 0, count: 0 };
+      subjectMarks[m.subject.name].total += m.marksObtained;
+      subjectMarks[m.subject.name].count += 1;
     }
   });
 
@@ -26,7 +27,7 @@ const fetchLatestMetrics = async (studentId) => {
   }
 
   const overallAvg = validMarks.length > 0 ? validMarks.reduce((a, b) => a + b.marksObtained, 0) / validMarks.length : 0;
-  const attPct = attendance.length > 0 ? Math.round((attendance.filter(a => a.status === 'present').length / attendance.length) * 100) : 0;
+  const attPct = attendance.length > 0 ? Math.round((attendance.filter(a => a.status === "present").length / attendance.length) * 100) : 0;
 
   return {
     subjectMarks: formattedSubjects,
@@ -37,9 +38,13 @@ const fetchLatestMetrics = async (studentId) => {
 
 exports.getDashboard = async (req, res) => {
   try {
-    const interventions = await AiIntervention.find({}).populate("studentId", "name studentId classSection");
-    
-    let total = interventions.length;
+    const interventions = await prisma.aiIntervention.findMany({
+      include: {
+        student: { select: { id: true, name: true, studentId: true, profilePic: true } }
+      }
+    });
+
+    const total = interventions.length;
     let improving = 0;
     let declining = 0;
     let noChange = 0;
@@ -48,11 +53,11 @@ exports.getDashboard = async (req, res) => {
     const now = new Date();
 
     const enriched = interventions.map(inv => {
-      // Logic for trends (assuming last review is latest)
+      const reviews = Array.isArray(inv.reviews) ? inv.reviews : [];
       let trend = "stable";
-      if (inv.reviews && inv.reviews.length > 0 && inv.baselineMetrics) {
+      if (reviews.length > 0 && inv.baselineMetrics) {
         const baseAvg = inv.baselineMetrics.overallAverage || 0;
-        const latestAvg = inv.reviews[inv.reviews.length - 1].snapshotMetrics.overallAverage || 0;
+        const latestAvg = reviews[reviews.length - 1]?.snapshotMetrics?.overallAverage || 0;
         if (latestAvg > baseAvg + 2) { trend = "improving"; improving++; }
         else if (latestAvg < baseAvg - 2) { trend = "declining"; declining++; }
         else { trend = "stable"; noChange++; }
@@ -65,13 +70,14 @@ exports.getDashboard = async (req, res) => {
       }
 
       return {
-        _id: inv._id,
-        student: inv.studentId,
+        _id: inv.id,
+        id: inv.id,
+        student: inv.student,
         subjects: inv.subjects,
         status: inv.status,
         reviewDate: inv.reviewDate,
         trend,
-        baseline: inv.baselineMetrics?.overallAverage || 0,
+        baseline: inv.baselineMetrics?.overallAverage || 0
       };
     });
 
@@ -93,18 +99,22 @@ exports.createIntervention = async (req, res) => {
 
     const baselineMetrics = await fetchLatestMetrics(studentId);
 
-    const formattedActions = actionItems.map(item => ({ item, completed: false }));
+    const formattedActions = Array.isArray(actionItems)
+      ? actionItems.map(item => ({ item, completed: false }))
+      : [];
 
-    const inv = await AiIntervention.create({
-      studentId,
-      principalId: req.user._id,
-      concern,
-      improvementTarget,
-      subjects,
-      actionItems: formattedActions,
-      reviewDate,
-      baselineMetrics,
-      status: "Planned"
+    const inv = await prisma.aiIntervention.create({
+      data: {
+        studentId,
+        principalId: req.user.id,
+        concern,
+        improvementTarget,
+        subjects: subjects || [],
+        actionItems: formattedActions,
+        reviewDate: reviewDate ? new Date(reviewDate) : null,
+        baselineMetrics,
+        status: "Planned"
+      }
     });
 
     res.json({ success: true, data: inv });
@@ -115,10 +125,21 @@ exports.createIntervention = async (req, res) => {
 
 exports.getIntervention = async (req, res) => {
   try {
-    const inv = await AiIntervention.findById(req.params.id).populate("studentId", "name studentId classSection profilePhoto");
+    const inv = await prisma.aiIntervention.findUnique({
+      where: { id: req.params.id },
+      include: {
+        student: { select: { id: true, name: true, studentId: true, profilePic: true } }
+      }
+    });
     if (!inv) return res.status(404).json({ success: false, message: "Not found" });
-    const latestMetrics = await fetchLatestMetrics(inv.studentId._id);
-    res.json({ success: true, data: { intervention: inv, currentMetrics: latestMetrics } });
+
+    const latestMetrics = await fetchLatestMetrics(inv.studentId);
+    const formatted = {
+      ...inv,
+      studentId: inv.student
+    };
+
+    res.json({ success: true, data: { intervention: formatted, currentMetrics: latestMetrics } });
   } catch (error) {
     res.status(500).json({ success: false, message: "Failed to fetch intervention" });
   }
@@ -127,14 +148,18 @@ exports.getIntervention = async (req, res) => {
 exports.updateIntervention = async (req, res) => {
   try {
     const { status, actionItems, reviewDate } = req.body;
-    const inv = await AiIntervention.findById(req.params.id);
-    if (!inv) return res.status(404).json({ success: false, message: "Not found" });
+    const existing = await prisma.aiIntervention.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Not found" });
 
-    if (status) inv.status = status;
-    if (reviewDate) inv.reviewDate = reviewDate;
-    if (actionItems) inv.actionItems = actionItems;
+    const data = {};
+    if (status) data.status = status;
+    if (reviewDate) data.reviewDate = new Date(reviewDate);
+    if (actionItems) data.actionItems = actionItems;
 
-    await inv.save();
+    const inv = await prisma.aiIntervention.update({
+      where: { id: existing.id },
+      data
+    });
     res.json({ success: true, data: inv });
   } catch (error) {
     res.status(500).json({ success: false, message: "Failed to update intervention" });
@@ -144,46 +169,62 @@ exports.updateIntervention = async (req, res) => {
 exports.generateReview = async (req, res) => {
   try {
     const { principalNotes } = req.body;
-    const inv = await AiIntervention.findById(req.params.id).populate("studentId", "name");
+    const inv = await prisma.aiIntervention.findUnique({
+      where: { id: req.params.id },
+      include: { student: { select: { id: true, name: true } } }
+    });
     if (!inv) return res.status(404).json({ success: false, message: "Not found" });
 
-    const currentMetrics = await fetchLatestMetrics(inv.studentId._id);
+    const currentMetrics = await fetchLatestMetrics(inv.studentId);
+    const actionItems = Array.isArray(inv.actionItems) ? inv.actionItems : [];
 
     const aiPayload = {
       baseline: inv.baselineMetrics,
       current: currentMetrics,
       target: inv.improvementTarget,
       concern: inv.concern,
-      actionItemsCompleted: inv.actionItems.filter(a => a.completed).length,
-      actionItemsTotal: inv.actionItems.length
+      actionItemsCompleted: actionItems.filter(a => a.completed).length,
+      actionItemsTotal: actionItems.length
     };
 
     const prompt = `Review the student's progress based strictly on the provided JSON data comparing baseline metrics to current metrics. 
 Data: ${JSON.stringify(aiPayload, null, 2)}`;
-    
-    const aiSummary = await openRouterService.generateChatAnswer(prompt, aiPayload, [{role: "system", content: "You are an AI tracking academic interventions. Summarize progress strictly comparing baseline vs current metrics. Format nicely in markdown with sections: Progress Summary, Target Achievement Status, Areas Still Requiring Attention, Suggested Next Steps."}]);
 
-    inv.reviews.push({
+    const aiSummary = await openRouterService.generateChatAnswer(
+      prompt,
+      aiPayload,
+      [{ role: "system", content: "You are an AI tracking academic interventions. Summarize progress strictly comparing baseline vs current metrics. Format nicely in markdown with sections: Progress Summary, Target Achievement Status, Areas Still Requiring Attention, Suggested Next Steps." }]
+    );
+
+    const reviews = Array.isArray(inv.reviews) ? [...inv.reviews] : [];
+    reviews.push({
       aiSummary,
       principalNotes,
       snapshotMetrics: currentMetrics,
-      date: new Date()
+      date: new Date().toISOString()
     });
 
-    if (inv.status === "Planned") inv.status = "In Progress";
-    await inv.save();
+    const updated = await prisma.aiIntervention.update({
+      where: { id: inv.id },
+      data: {
+        reviews,
+        status: inv.status === "Planned" ? "In Progress" : inv.status
+      }
+    });
 
     // Send Notification to Principal
-    await Notification.create({
-      recipientId: req.user._id,
-      type: "INTERVENTION_REVIEW",
-      title: "Intervention Review Recorded",
-      message: `A progress review for ${inv.studentId.name} has been securely logged.`,
-      relatedId: inv._id,
-      relatedModel: "AiIntervention"
+    await prisma.notification.create({
+      data: {
+        recipientId: req.user.id,
+        type: "INTERVENTION_REVIEW",
+        title: "Intervention Review Recorded",
+        message: `A progress review for ${inv.student.name} has been securely logged.`,
+        relatedId: inv.id,
+        relatedModel: "AiIntervention"
+      }
     });
 
-    res.json({ success: true, data: inv });
+    res.json({ success: true, data: updated });
   } catch (error) {
     console.error("AI Review Error:", error);
     res.status(500).json({ success: false, message: "Failed to generate AI review" });

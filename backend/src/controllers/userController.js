@@ -1,12 +1,21 @@
-const User = require("../models/User");
+const bcrypt = require("bcryptjs");
+const { prisma } = require("../config/prisma");
+
+const stripPassword = (user) => {
+  if (!user) return user;
+  const { password, ...rest } = user;
+  return rest;
+};
 
 // @desc    Get all pending teachers
 // @route   GET /api/users/pending-teachers
 // @access  Private (Principal)
 const getPendingTeachers = async (req, res) => {
   try {
-    const teachers = await User.find({ role: "teacher", status: "pending" }).select("-password");
-    res.json({ success: true, data: teachers });
+    const teachers = await prisma.user.findMany({
+      where: { role: "teacher", status: "pending" },
+    });
+    res.json({ success: true, data: teachers.map(stripPassword) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -17,16 +26,18 @@ const getPendingTeachers = async (req, res) => {
 // @access  Private (Principal)
 const approveTeacher = async (req, res) => {
   try {
-    const user = await User.findById(req.params.id);
-    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "User not found" });
 
-    user.status = "active";
-    await user.save();
+    const user = await prisma.user.update({
+      where: { id: req.params.id },
+      data: { status: "active" },
+    });
 
     const { createNotification } = require("../services/notificationService");
     await createNotification({
-      recipientId: user._id,
-      senderId: req.user._id,
+      recipientId: user.id,
+      senderId: req.user.id,
       type: "account_approved",
       title: "Account Approved",
       message: "Your teacher account has been approved by the Principal.",
@@ -44,11 +55,13 @@ const approveTeacher = async (req, res) => {
 // @access  Private (Principal)
 const rejectTeacher = async (req, res) => {
   try {
-    const user = await User.findById(req.params.id);
-    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "User not found" });
 
-    user.status = "blocked";
-    await user.save();
+    const user = await prisma.user.update({
+      where: { id: req.params.id },
+      data: { status: "blocked" },
+    });
 
     res.json({ success: true, message: "Teacher rejected", data: user });
   } catch (error) {
@@ -61,8 +74,10 @@ const rejectTeacher = async (req, res) => {
 // @access  Private (Principal)
 const getActiveTeachers = async (req, res) => {
   try {
-    const teachers = await User.find({ role: "teacher", status: "active" }).select("-password");
-    res.json({ success: true, data: teachers });
+    const teachers = await prisma.user.findMany({
+      where: { role: "teacher", status: "active" },
+    });
+    res.json({ success: true, data: teachers.map(stripPassword) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -73,7 +88,7 @@ const getActiveTeachers = async (req, res) => {
 // @access  Private
 const updateProfile = async (req, res) => {
   try {
-    const user = await User.findById(req.user._id);
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
@@ -86,21 +101,25 @@ const updateProfile = async (req, res) => {
       }
     }
 
-    if (req.body.name) user.name = req.body.name;
+    const updateData = {};
+
+    if (req.body.name) updateData.name = req.body.name;
     if (req.body.email && req.body.email !== user.email) {
-      const existingUser = await User.findOne({ email: req.body.email, _id: { $ne: user._id } });
+      const existingUser = await prisma.user.findFirst({
+        where: { email: req.body.email, id: { not: user.id } },
+      });
       if (existingUser) {
         return res.status(400).json({ success: false, message: "Email is already in use by another account." });
       }
-      user.email = req.body.email;
+      updateData.email = req.body.email;
     }
-    if (req.body.phone !== undefined) user.phone = req.body.phone;
-    if (req.body.address !== undefined) user.address = req.body.address;
-    
+    if (req.body.phone !== undefined) updateData.phone = req.body.phone;
+    if (req.body.address !== undefined) updateData.address = req.body.address;
+
     // Date of Birth validation & update
     if (req.body.dateOfBirth !== undefined) {
       if (req.body.dateOfBirth === "" || req.body.dateOfBirth === null) {
-        user.dateOfBirth = undefined;
+        updateData.dateOfBirth = null;
       } else {
         const dob = new Date(req.body.dateOfBirth);
         if (isNaN(dob.getTime())) {
@@ -109,7 +128,7 @@ const updateProfile = async (req, res) => {
         if (dob > new Date()) {
           return res.status(400).json({ success: false, message: "Date of Birth cannot be in the future" });
         }
-        user.dateOfBirth = dob;
+        updateData.dateOfBirth = dob;
       }
     }
 
@@ -119,31 +138,35 @@ const updateProfile = async (req, res) => {
       if (req.body.bloodGroup && !allowedBloodGroups.includes(req.body.bloodGroup)) {
         return res.status(400).json({ success: false, message: "Invalid Blood Group selection" });
       }
-      user.bloodGroup = req.body.bloodGroup || "Unknown / Not specified";
+      updateData.bloodGroup = req.body.bloodGroup || "Unknown / Not specified";
     }
 
     // Password update
     if (req.body.password) {
-      user.password = req.body.password;
+      const salt = await bcrypt.genSalt(10);
+      updateData.password = await bcrypt.hash(req.body.password, salt);
     }
 
-    await user.save();
+    const updatedUser = await prisma.user.update({
+      where: { id: user.id },
+      data: updateData,
+    });
 
     res.json({
       success: true,
       message: "Profile updated successfully",
       user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        address: user.address,
-        role: user.role,
-        status: user.status,
-        profilePic: user.profilePic,
-        dateOfBirth: user.dateOfBirth,
-        bloodGroup: user.bloodGroup
-      }
+        id: updatedUser.id,
+        name: updatedUser.name,
+        email: updatedUser.email,
+        phone: updatedUser.phone,
+        address: updatedUser.address,
+        role: updatedUser.role,
+        status: updatedUser.status,
+        profilePic: updatedUser.profilePic,
+        dateOfBirth: updatedUser.dateOfBirth,
+        bloodGroup: updatedUser.bloodGroup,
+      },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -155,15 +178,17 @@ const updateProfile = async (req, res) => {
 // @access  Private
 const getStudents = async (req, res) => {
   try {
-    let query = { role: "student" };
+    let where = { role: "student" };
     if (req.user && req.user.role === "teacher") {
-      const Class = require("../models/Class");
-      const teacherClasses = await Class.find({ teacherId: req.user._id }).select("students");
-      const studentIds = teacherClasses.flatMap(c => c.students);
-      query = { role: "student", _id: { $in: studentIds } };
+      const teacherClasses = await prisma.class.findMany({
+        where: { teacherId: req.user.id },
+        select: { students: { select: { id: true } } },
+      });
+      const studentIds = teacherClasses.flatMap((c) => c.students.map((s) => s.id));
+      where = { role: "student", id: { in: studentIds } };
     }
-    const students = await User.find(query).select("-password");
-    res.json({ success: true, data: students });
+    const students = await prisma.user.findMany({ where });
+    res.json({ success: true, data: students.map(stripPassword) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -177,9 +202,10 @@ const uploadProfilePic = async (req, res) => {
     if (!req.file) {
       return res.status(400).json({ success: false, message: "No file provided" });
     }
-    const user = await User.findById(req.user._id);
-    user.profilePic = req.file.path; // Cloudinary URL
-    await user.save();
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: { profilePic: req.file.path }, // Cloudinary URL
+    });
     res.json({ success: true, url: req.file.path });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -191,9 +217,10 @@ const uploadProfilePic = async (req, res) => {
 // @access  Private
 const deleteProfilePic = async (req, res) => {
   try {
-    const user = await User.findById(req.user._id);
-    user.profilePic = "";
-    await user.save();
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: { profilePic: "" },
+    });
     res.json({ success: true, message: "Profile picture removed" });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -206,28 +233,33 @@ const deleteProfilePic = async (req, res) => {
 const resetStudentPassword = async (req, res) => {
   try {
     const studentId = req.params.id;
-    const Class = require("../models/Class");
-    const SecurityEvent = require("../models/SecurityEvent");
-    const crypto = require("crypto");
 
     // Verify teacher is actually assigned to the student's class
-    const studentClass = await Class.findOne({ students: studentId });
+    const studentClass = await prisma.class.findFirst({
+      where: {
+        students: { some: { id: studentId } },
+      },
+    });
     if (!studentClass) {
       return res.status(404).json({ success: false, message: "Student is not enrolled in any class." });
     }
 
     let isStudentInTeacherClass = false;
-    if (studentClass.teacherId && studentClass.teacherId.toString() === req.user._id.toString()) {
+    if (studentClass.teacherId && studentClass.teacherId === req.user.id) {
       isStudentInTeacherClass = true;
     } else {
-      const TeacherAssignment = require("../models/TeacherAssignment");
-      const assignments = await TeacherAssignment.find({ teacherId: req.user._id })
-        .populate("standardId", "name")
-        .populate("sectionId", "name");
-      
-      isStudentInTeacherClass = assignments.some(a => 
-        a.standardId?.name === studentClass.standard && 
-        a.sectionId?.name === studentClass.section
+      const assignments = await prisma.teacherAssignment.findMany({
+        where: { teacherId: req.user.id },
+        include: {
+          standard: { select: { name: true } },
+          section: { select: { name: true } },
+        },
+      });
+
+      isStudentInTeacherClass = assignments.some(
+        (a) =>
+          a.standard?.name === studentClass.standard &&
+          a.section?.name === studentClass.section
       );
     }
 
@@ -235,7 +267,7 @@ const resetStudentPassword = async (req, res) => {
       return res.status(403).json({ success: false, message: "You are not authorized to reset this student's password." });
     }
 
-    const student = await User.findById(studentId);
+    const student = await prisma.user.findUnique({ where: { id: studentId } });
     if (!student || student.role !== "student") {
       return res.status(404).json({ success: false, message: "Student not found." });
     }
@@ -244,25 +276,34 @@ const resetStudentPassword = async (req, res) => {
     const generateSecureTempPassword = require("../utils/generatePassword");
     const tempPassword = generateSecureTempPassword();
 
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(tempPassword, salt);
+
     // Update student
-    student.password = tempPassword;
-    student.mustChangePassword = true;
-    student.sessionVersion = (student.sessionVersion || 1) + 1;
-    await student.save();
+    await prisma.user.update({
+      where: { id: student.id },
+      data: {
+        password: hashedPassword,
+        mustChangePassword: true,
+        sessionVersion: (student.sessionVersion || 1) + 1,
+      },
+    });
 
     // Log security event
-    await SecurityEvent.create({
-      actorId: req.user._id,
-      targetId: student._id,
-      eventType: "password_reset",
-      ipAddress: req.ip,
-      userAgent: req.headers["user-agent"]
+    await prisma.securityEvent.create({
+      data: {
+        actorId: req.user.id,
+        targetId: student.id,
+        eventType: "password_reset",
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"],
+      },
     });
 
     res.json({
       success: true,
       message: "Password reset successfully.",
-      tempPassword
+      tempPassword,
     });
   } catch (error) {
     console.error("Error in resetStudentPassword:", error);
@@ -278,16 +319,17 @@ const saveFCMToken = async (req, res) => {
     const { token } = req.body;
     if (!token) return res.status(400).json({ success: false, message: "Token is required" });
 
-    const user = await User.findById(req.user._id);
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
     if (!user) return res.status(404).json({ success: false, message: "User not found" });
 
-    if (!user.fcmTokens) {
-      user.fcmTokens = [];
-    }
-    
-    if (!user.fcmTokens.includes(token)) {
-      user.fcmTokens.push(token);
-      await user.save();
+    const currentTokens = user.fcmTokens || [];
+    if (!currentTokens.includes(token)) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          fcmTokens: [...currentTokens, token],
+        },
+      });
     }
 
     res.json({ success: true, message: "Token saved successfully" });
@@ -301,26 +343,26 @@ const saveFCMToken = async (req, res) => {
 // @access  Private
 const testNotification = async (req, res) => {
   try {
-    const user = await User.findById(req.user._id);
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
     if (!user || !user.fcmTokens || user.fcmTokens.length === 0) {
       return res.status(400).json({ success: false, message: "No FCM tokens found for user. Please allow notifications first." });
     }
 
     const admin = require("../config/firebaseInit");
-    
+
     const payload = {
       notification: {
         title: "Test Notification 🚀",
         body: "Hello! Web Push Notifications are working perfectly!",
-      }
+      },
     };
 
     const response = await admin.messaging().sendToDevice(user.fcmTokens, payload);
-    
-    res.json({ 
-      success: true, 
+
+    res.json({
+      success: true,
       message: "Test notification sent!",
-      response: response
+      response: response,
     });
   } catch (error) {
     console.error("FCM Error:", error);
@@ -339,5 +381,5 @@ module.exports = {
   deleteProfilePic,
   resetStudentPassword,
   saveFCMToken,
-  testNotification
+  testNotification,
 };

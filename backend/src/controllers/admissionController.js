@@ -1,15 +1,19 @@
-const User = require("../models/User");
-const Enrollment = require("../models/Enrollment");
+const bcrypt = require("bcryptjs");
+const { prisma } = require("../config/prisma");
 
 // @desc    Admit a student (new or existing)
 // @route   POST /api/admissions
 // @access  Private (Principal only)
 const admitStudent = async (req, res) => {
   try {
-    const { 
+    const {
       studentId, // Optional: if existing student
-      name, email, password, // If new student
-      academicYearId, classId, rollNumber 
+      name,
+      email,
+      password, // If new student
+      academicYearId,
+      classId,
+      rollNumber,
     } = req.body;
 
     let targetStudentId = studentId;
@@ -20,7 +24,7 @@ const admitStudent = async (req, res) => {
       }
 
       // Check if email exists
-      const existingUser = await User.findOne({ email });
+      const existingUser = await prisma.user.findUnique({ where: { email } });
       if (existingUser) {
         return res.status(400).json({ success: false, message: "User with this email already exists. Use the existing student flow." });
       }
@@ -31,29 +35,38 @@ const admitStudent = async (req, res) => {
         tempPassword = generateSecureTempPassword();
       }
 
-      const newUser = await User.create({
-        name,
-        email,
-        password: tempPassword,
-        mustChangePassword: true,
-        role: "student"
+      const salt = await bcrypt.genSalt(10);
+      const hashedPassword = await bcrypt.hash(tempPassword, salt);
+
+      const newUser = await prisma.user.create({
+        data: {
+          name,
+          email,
+          password: hashedPassword,
+          mustChangePassword: true,
+          role: "student",
+        },
       });
-      targetStudentId = newUser._id;
+      targetStudentId = newUser.id;
     }
 
     // Check if already enrolled in this academic year
-    const existingEnrollment = await Enrollment.findOne({ studentId: targetStudentId, academicYearId });
+    const existingEnrollment = await prisma.enrollment.findFirst({
+      where: { studentId: targetStudentId, academicYearId },
+    });
     if (existingEnrollment) {
       return res.status(400).json({ success: false, message: "Student is already enrolled in this academic year" });
     }
 
-    const enrollment = await Enrollment.create({
-      studentId: targetStudentId,
-      academicYearId,
-      classId,
-      status: "active",
-      type: "new_admission",
-      rollNumber
+    const enrollment = await prisma.enrollment.create({
+      data: {
+        studentId: targetStudentId,
+        academicYearId,
+        classId,
+        status: "active",
+        type: "new_admission",
+        rollNumber,
+      },
     });
 
     res.status(201).json({ success: true, message: "Student admitted successfully", data: enrollment });
@@ -63,5 +76,5 @@ const admitStudent = async (req, res) => {
 };
 
 module.exports = {
-  admitStudent
+  admitStudent,
 };

@@ -1,10 +1,16 @@
-const Quiz = require("../models/Quiz");
-const QuizSubmission = require("../models/QuizSubmission");
-const TeacherAssignment = require("../models/TeacherAssignment");
-const Standard = require("../models/Standard");
-const Section = require("../models/Section");
-const Class = require("../models/Class");
-const User = require("../models/User");
+const crypto = require("crypto");
+const { prisma } = require("../config/prisma");
+
+const formatQuiz = (q) => {
+  if (!q) return q;
+  const { standard, section, creator, ...rest } = q;
+  return {
+    ...rest,
+    ...(standard !== undefined ? { standardId: standard } : {}),
+    ...(section !== undefined ? { sectionId: section } : {}),
+    ...(creator !== undefined ? { createdBy: creator } : {}),
+  };
+};
 
 // Helper to scramble a word for Word Scramble activity
 const scrambleWord = (word) => {
@@ -37,21 +43,25 @@ const isActivityComingSoon = (startDate, now = new Date()) => {
 // @access  Private (Teacher)
 exports.getTeacherAssignments = async (req, res) => {
   try {
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
 
-    const assignments = await TeacherAssignment.find({ teacherId })
-      .populate("standardId", "name")
-      .populate("sectionId", "name");
+    const assignments = await prisma.teacherAssignment.findMany({
+      where: { teacherId },
+      include: {
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+      },
+    });
 
     const standardsMap = {};
 
     assignments.forEach((asg) => {
-      if (!asg.standardId || !asg.sectionId) return;
+      if (!asg.standard || !asg.section) return;
 
-      const stdId = asg.standardId._id.toString();
-      const stdName = asg.standardId.name;
-      const secId = asg.sectionId._id.toString();
-      const secName = asg.sectionId.name;
+      const stdId = asg.standard.id;
+      const stdName = asg.standard.name;
+      const secId = asg.section.id;
+      const secName = asg.section.name;
       const subject = asg.subject;
 
       if (!standardsMap[stdId]) {
@@ -109,7 +119,7 @@ exports.createQuiz = async (req, res) => {
       questions,
     } = req.body;
 
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
 
     const validTypes = [
       "quiz",
@@ -138,11 +148,13 @@ exports.createQuiz = async (req, res) => {
       });
     }
 
-    // STRICT BACKEND AUTHORIZATION: Verify teacher assignment in TeacherAssignment collection
-    const teacherAssignments = await TeacherAssignment.find({
-      teacherId,
-      standardId,
-      sectionId,
+    // STRICT BACKEND AUTHORIZATION: Verify teacher assignment in TeacherAssignment table
+    const teacherAssignments = await prisma.teacherAssignment.findMany({
+      where: {
+        teacherId,
+        standardId,
+        sectionId,
+      },
     });
 
     if (!teacherAssignments || teacherAssignments.length === 0) {
@@ -172,6 +184,7 @@ exports.createQuiz = async (req, res) => {
     for (let i = 0; i < questions.length; i++) {
       const q = questions[i];
       const qMarks = Number(q.marks) > 0 ? Number(q.marks) : 1;
+      const itemId = q._id || q.id || crypto.randomUUID();
 
       if (type === "quiz" || type === "maths_challenge" || type === "puzzle" || type === "image_challenge") {
         if (!q.question || !q.question.trim()) {
@@ -184,6 +197,8 @@ exports.createQuiz = async (req, res) => {
           return res.status(400).json({ success: false, message: `Item ${i + 1} correct answer is required.` });
         }
         validatedItems.push({
+          _id: itemId,
+          id: itemId,
           question: q.question.trim(),
           options: q.options.map((o) => ({ key: o.key, text: o.text ? o.text.trim() : "" })),
           correctAnswer: q.correctAnswer,
@@ -195,6 +210,8 @@ exports.createQuiz = async (req, res) => {
           return res.status(400).json({ success: false, message: `Word ${i + 1} is required.` });
         }
         validatedItems.push({
+          _id: itemId,
+          id: itemId,
           word: q.word.trim().toUpperCase(),
           hint: q.hint ? q.hint.trim() : "",
           marks: qMarks,
@@ -205,6 +222,8 @@ exports.createQuiz = async (req, res) => {
         }
         const isTrueVal = String(q.correctAnswer || q.isTrue).toLowerCase() === "true";
         validatedItems.push({
+          _id: itemId,
+          id: itemId,
           statement: q.statement.trim(),
           isTrue: isTrueVal,
           correctAnswer: isTrueVal ? "true" : "false",
@@ -218,6 +237,8 @@ exports.createQuiz = async (req, res) => {
           return res.status(400).json({ success: false, message: `Answer for blank ${i + 1} is required.` });
         }
         validatedItems.push({
+          _id: itemId,
+          id: itemId,
           blankQuestion: q.blankQuestion.trim(),
           blankAnswer: q.blankAnswer.trim(),
           marks: qMarks,
@@ -227,6 +248,8 @@ exports.createQuiz = async (req, res) => {
           return res.status(400).json({ success: false, message: `Match Pair ${i + 1} requires both Left and Right items.` });
         }
         validatedItems.push({
+          _id: itemId,
+          id: itemId,
           leftItem: q.leftItem.trim(),
           rightItem: q.rightItem.trim(),
           marks: qMarks,
@@ -247,20 +270,22 @@ exports.createQuiz = async (req, res) => {
       return res.status(400).json({ success: false, message: "End date must be after start date." });
     }
 
-    const newActivity = await Quiz.create({
-      activityType: type,
-      title: title.trim(),
-      description: description ? description.trim() : "",
-      standardId,
-      sectionId,
-      subject: subject.trim(),
-      createdBy: teacherId,
-      questions: validatedItems,
-      totalMarks: calculatedTotalMarks,
-      startDate: start,
-      endDate: end,
-      timeLimit: Number(timeLimit) > 0 ? Number(timeLimit) : 0,
-      status: "active",
+    const newActivity = await prisma.quiz.create({
+      data: {
+        activityType: type,
+        title: title.trim(),
+        description: description ? description.trim() : "",
+        standardId,
+        sectionId,
+        subject: subject.trim(),
+        createdBy: teacherId,
+        questions: validatedItems,
+        totalMarks: calculatedTotalMarks,
+        startDate: start,
+        endDate: end,
+        timeLimit: Number(timeLimit) > 0 ? Number(timeLimit) : 0,
+        status: "active",
+      },
     });
 
     res.status(201).json({
@@ -279,29 +304,33 @@ exports.createQuiz = async (req, res) => {
 // @access  Private (Teacher)
 exports.getTeacherQuizzes = async (req, res) => {
   try {
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
     const { activityType } = req.query;
 
-    let query = { createdBy: teacherId };
-    if (activityType) query.activityType = activityType;
+    const where = { createdBy: teacherId };
+    if (activityType) where.activityType = activityType;
 
-    const quizzes = await Quiz.find(query)
-      .populate("standardId", "name")
-      .populate("sectionId", "name")
-      .sort({ createdAt: -1 });
+    const quizzes = await prisma.quiz.findMany({
+      where,
+      include: {
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
 
     const enhancedQuizzes = await Promise.all(
       quizzes.map(async (quiz) => {
-        const quizObj = quiz.toObject();
-        const submissionsCount = await QuizSubmission.countDocuments({ quizId: quiz._id });
+        const quizObj = formatQuiz(quiz);
+        const submissionsCount = await prisma.quizSubmission.count({ where: { quizId: quiz.id } });
 
-        const stdName = quiz.standardId?.name;
-        const secName = quiz.sectionId?.name;
+        const stdName = quiz.standard?.name;
+        const secName = quiz.section?.name;
         let totalEnrolled = 0;
         if (stdName && secName) {
-          const studentClass = await Class.findOne({
-            standard: stdName,
-            section: secName,
+          const studentClass = await prisma.class.findFirst({
+            where: { standard: stdName, section: secName },
+            include: { students: { select: { id: true } } },
           });
           if (studentClass && studentClass.students) {
             totalEnrolled = studentClass.students.length;
@@ -310,12 +339,12 @@ exports.getTeacherQuizzes = async (req, res) => {
 
         let averageScore = 0;
         if (submissionsCount > 0) {
-          const aggregate = await QuizSubmission.aggregate([
-            { $match: { quizId: quiz._id } },
-            { $group: { _id: null, avgPercentage: { $avg: "$percentage" } } },
-          ]);
-          if (aggregate.length > 0) {
-            averageScore = Math.round(aggregate[0].avgPercentage);
+          const aggregate = await prisma.quizSubmission.aggregate({
+            where: { quizId: quiz.id },
+            _avg: { percentage: true },
+          });
+          if (aggregate._avg.percentage !== null) {
+            averageScore = Math.round(aggregate._avg.percentage);
           }
         }
 
@@ -345,52 +374,66 @@ exports.getTeacherQuizzes = async (req, res) => {
 // @access  Private (Student)
 exports.getStudentQuizzes = async (req, res) => {
   try {
-    let studentId = req.user._id;
+    let studentId = req.user.id;
     const { activityType } = req.query;
 
     if (req.user.role === "parent") {
-      const parentUser = await User.findById(req.user._id);
+      const parentUser = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        include: { children: { select: { id: true } } },
+      });
       if (!parentUser || !parentUser.children || parentUser.children.length === 0) {
         return res.status(404).json({ success: false, message: "No children linked to account." });
       }
-      studentId = req.query.studentId || parentUser.children[0];
+      studentId = req.query.studentId || parentUser.children[0].id;
     }
 
-    const studentClass = await Class.findOne({ students: studentId });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: studentId } } },
+    });
     if (!studentClass) {
       return res.json({ success: true, data: [] });
     }
 
-    const standardDoc = await Standard.findOne({ name: studentClass.standard });
+    const standardDoc = await prisma.standard.findUnique({ where: { name: studentClass.standard } });
     if (!standardDoc) return res.json({ success: true, data: [] });
 
-    const sectionDoc = await Section.findOne({
-      name: studentClass.section,
-      standardId: standardDoc._id,
+    const sectionDoc = await prisma.section.findFirst({
+      where: {
+        name: studentClass.section,
+        standardId: standardDoc.id,
+      },
     });
     if (!sectionDoc) return res.json({ success: true, data: [] });
 
-    let query = {
-      standardId: standardDoc._id,
-      sectionId: sectionDoc._id,
+    const where = {
+      standardId: standardDoc.id,
+      sectionId: sectionDoc.id,
     };
 
-    if (activityType) query.activityType = activityType;
+    if (activityType) where.activityType = activityType;
 
-    const quizzes = await Quiz.find(query)
-      .populate("createdBy", "name")
-      .populate("standardId", "name")
-      .populate("sectionId", "name")
-      .sort({ createdAt: -1 });
+    const quizzes = await prisma.quiz.findMany({
+      where,
+      include: {
+        creator: { select: { id: true, name: true } },
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
 
     const now = new Date();
     const studentQuizzes = await Promise.all(
       quizzes.map(async (quiz) => {
-        const quizObj = quiz.toObject();
+        const quizObj = formatQuiz(quiz);
+        const questionsArr = Array.isArray(quiz.questions) ? quiz.questions : [];
 
-        const submission = await QuizSubmission.findOne({
-          quizId: quiz._id,
-          studentId,
+        const submission = await prisma.quizSubmission.findFirst({
+          where: {
+            quizId: quiz.id,
+            studentId,
+          },
         });
 
         let status = "active";
@@ -407,7 +450,7 @@ exports.getStudentQuizzes = async (req, res) => {
 
         return {
           ...quizObj,
-          questionCount: quiz.questions ? quiz.questions.length : 0,
+          questionCount: questionsArr.length,
           studentStatus: status,
           submission: submission
             ? {
@@ -434,25 +477,32 @@ exports.getStudentQuizzes = async (req, res) => {
 exports.getQuizById = async (req, res) => {
   try {
     const quizId = req.params.id;
-    const quiz = await Quiz.findById(quizId)
-      .populate("standardId", "name")
-      .populate("sectionId", "name")
-      .populate("createdBy", "name email");
+    const quiz = await prisma.quiz.findUnique({
+      where: { id: quizId },
+      include: {
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+        creator: { select: { id: true, name: true, email: true } },
+      },
+    });
 
     if (!quiz) {
       return res.status(404).json({ success: false, message: "Activity not found." });
     }
 
-    const quizObj = quiz.toObject();
+    const quizObj = formatQuiz(quiz);
+    const questionsArr = Array.isArray(quizObj.questions) ? quizObj.questions : [];
 
     if (req.user.role === "student") {
-      let studentId = req.user._id;
+      const studentId = req.user.id;
 
-      const studentClass = await Class.findOne({ students: studentId });
+      const studentClass = await prisma.class.findFirst({
+        where: { students: { some: { id: studentId } } },
+      });
       if (
         !studentClass ||
-        studentClass.standard !== quiz.standardId?.name ||
-        studentClass.section !== quiz.sectionId?.name
+        studentClass.standard !== quiz.standard?.name ||
+        studentClass.section !== quiz.section?.name
       ) {
         return res.status(403).json({
           success: false,
@@ -460,13 +510,15 @@ exports.getQuizById = async (req, res) => {
         });
       }
 
-      const submission = await QuizSubmission.findOne({ quizId: quiz._id, studentId });
+      const submission = await prisma.quizSubmission.findFirst({
+        where: { quizId: quiz.id, studentId },
+      });
       quizObj.submission = submission;
 
       // If NOT submitted yet, sanitize answers based on activityType
       if (!submission) {
         const type = quizObj.activityType || "quiz";
-        quizObj.questions = quizObj.questions.map((q) => {
+        quizObj.questions = questionsArr.map((q) => {
           const sanitized = { ...q };
 
           if (type === "quiz" || type === "maths_challenge" || type === "puzzle" || type === "image_challenge") {
@@ -488,8 +540,7 @@ exports.getQuizById = async (req, res) => {
 
         // For Match the Pair: provide a shuffled array of all right items so student can pair them
         if (type === "match_pair") {
-          const rightItems = quiz.questions.map((q) => q.rightItem).filter(Boolean);
-          // Shuffle rightItems
+          const rightItems = questionsArr.map((q) => q.rightItem).filter(Boolean);
           for (let i = rightItems.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
             [rightItems[i], rightItems[j]] = [rightItems[j], rightItems[i]];
@@ -512,18 +563,23 @@ exports.submitQuiz = async (req, res) => {
   try {
     const quizId = req.params.id;
     const { answers, timeTaken } = req.body; // answers: [{ questionId, selectedAnswer }]
-    const studentId = req.user._id;
+    const studentId = req.user.id;
 
-    const quiz = await Quiz.findById(quizId).populate("standardId").populate("sectionId");
+    const quiz = await prisma.quiz.findUnique({
+      where: { id: quizId },
+      include: { standard: true, section: true },
+    });
     if (!quiz) {
       return res.status(404).json({ success: false, message: "Activity not found." });
     }
 
-    const studentClass = await Class.findOne({ students: studentId });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: studentId } } },
+    });
     if (
       !studentClass ||
-      studentClass.standard !== quiz.standardId?.name ||
-      studentClass.section !== quiz.sectionId?.name
+      studentClass.standard !== quiz.standard?.name ||
+      studentClass.section !== quiz.section?.name
     ) {
       return res.status(403).json({
         success: false,
@@ -542,7 +598,9 @@ exports.submitQuiz = async (req, res) => {
     }
 
     // STRICT BACKEND CHECK: Prevent duplicate submissions
-    const existingSubmission = await QuizSubmission.findOne({ quizId: quiz._id, studentId });
+    const existingSubmission = await prisma.quizSubmission.findFirst({
+      where: { quizId: quiz.id, studentId },
+    });
     if (existingSubmission) {
       return res.status(400).json({
         success: false,
@@ -560,10 +618,12 @@ exports.submitQuiz = async (req, res) => {
     let wrongCount = 0;
     const processedAnswers = [];
     const type = quiz.activityType || "quiz";
+    const questionsArr = Array.isArray(quiz.questions) ? quiz.questions : [];
 
-    quiz.questions.forEach((q) => {
+    questionsArr.forEach((q) => {
+      const qId = q._id || q.id;
       const studentAns = answers.find(
-        (a) => a.questionId && a.questionId.toString() === q._id.toString()
+        (a) => a.questionId && qId && a.questionId.toString() === qId.toString()
       );
 
       const submittedVal = studentAns ? String(studentAns.selectedAnswer || "").trim() : "";
@@ -577,7 +637,6 @@ exports.submitQuiz = async (req, res) => {
         const expectedBool = q.isTrue !== undefined ? q.isTrue : String(q.correctAnswer).toLowerCase() === "true";
         isCorrect = submittedVal.toLowerCase() === String(expectedBool).toLowerCase();
       } else if (type === "fill_blank") {
-        // Normalized case-insensitive matching for fill in the blanks
         isCorrect = submittedVal.toLowerCase() === String(q.blankAnswer || "").trim().toLowerCase();
       } else if (type === "match_pair") {
         isCorrect = submittedVal.toLowerCase() === String(q.rightItem || "").trim().toLowerCase();
@@ -593,7 +652,7 @@ exports.submitQuiz = async (req, res) => {
       }
 
       processedAnswers.push({
-        questionId: q._id,
+        questionId: qId,
         selectedAnswer: submittedVal || "N/A",
         isCorrect,
         marksObtained,
@@ -603,23 +662,25 @@ exports.submitQuiz = async (req, res) => {
     const totalMarks = quiz.totalMarks || 1;
     const percentage = Math.round((totalScore / totalMarks) * 100);
 
-    const submission = await QuizSubmission.create({
-      quizId: quiz._id,
-      studentId,
-      answers: processedAnswers,
-      score: totalScore,
-      totalMarks,
-      percentage,
-      startedAt: new Date(),
-      submittedAt: new Date(),
-      timeTaken: Number(timeTaken) || 0,
+    const submission = await prisma.quizSubmission.create({
+      data: {
+        quizId: quiz.id,
+        studentId,
+        answers: processedAnswers,
+        score: totalScore,
+        totalMarks,
+        percentage,
+        startedAt: new Date(),
+        submittedAt: new Date(),
+        timeTaken: Number(timeTaken) || 0,
+      },
     });
 
     res.status(201).json({
       success: true,
       message: "Activity submitted successfully 🎉",
       data: {
-        submissionId: submission._id,
+        submissionId: submission.id,
         score: totalScore,
         totalMarks,
         percentage,
@@ -640,52 +701,66 @@ exports.submitQuiz = async (req, res) => {
 exports.getQuizResults = async (req, res) => {
   try {
     const quizId = req.params.id;
-    const quiz = await Quiz.findById(quizId)
-      .populate("standardId", "name")
-      .populate("sectionId", "name")
-      .populate("createdBy", "name email");
+    const quiz = await prisma.quiz.findUnique({
+      where: { id: quizId },
+      include: {
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+        creator: { select: { id: true, name: true, email: true } },
+      },
+    });
 
     if (!quiz) {
       return res.status(404).json({ success: false, message: "Activity not found." });
     }
 
-    if (req.user.role === "teacher" && quiz.createdBy._id.toString() !== req.user._id.toString()) {
-      const teacherAssignments = await TeacherAssignment.find({
-        teacherId: req.user._id,
-        standardId: quiz.standardId._id,
-        sectionId: quiz.sectionId._id,
+    if (req.user.role === "teacher" && quiz.createdBy !== req.user.id) {
+      const teacherAssignments = await prisma.teacherAssignment.findMany({
+        where: {
+          teacherId: req.user.id,
+          standardId: quiz.standardId,
+          sectionId: quiz.sectionId,
+        },
       });
       if (!teacherAssignments || teacherAssignments.length === 0) {
         return res.status(403).json({ success: false, message: "Unauthorized access to results." });
       }
     }
 
-    const stdName = quiz.standardId?.name;
-    const secName = quiz.sectionId?.name;
-    const studentClass = await Class.findOne({ standard: stdName, section: secName }).populate(
-      "students",
-      "name email studentId grNumber profilePic"
-    );
+    const stdName = quiz.standard?.name;
+    const secName = quiz.section?.name;
+    const studentClass = await prisma.class.findFirst({
+      where: { standard: stdName, section: secName },
+      include: {
+        students: {
+          select: { id: true, name: true, email: true, studentId: true, grNumber: true, profilePic: true },
+        },
+      },
+    });
 
-    const submissions = await QuizSubmission.find({ quizId: quiz._id }).populate(
-      "studentId",
-      "name email studentId grNumber profilePic"
-    );
+    const submissions = await prisma.quizSubmission.findMany({
+      where: { quizId: quiz.id },
+      include: {
+        student: {
+          select: { id: true, name: true, email: true, studentId: true, grNumber: true, profilePic: true },
+        },
+      },
+    });
 
     const submissionMap = {};
     submissions.forEach((sub) => {
-      if (sub.studentId) {
-        submissionMap[sub.studentId._id.toString()] = sub;
+      if (sub.student) {
+        submissionMap[sub.student.id] = sub;
       }
     });
 
     const studentsList = studentClass && studentClass.students ? studentClass.students : [];
 
     const studentResults = studentsList.map((st) => {
-      const sub = submissionMap[st._id.toString()];
+      const sub = submissionMap[st.id];
       if (sub) {
         return {
-          studentId: st._id,
+          studentId: st.id,
           name: st.name,
           email: st.email,
           grNumber: st.grNumber || st.studentId || "-",
@@ -698,7 +773,7 @@ exports.getQuizResults = async (req, res) => {
         };
       } else {
         return {
-          studentId: st._id,
+          studentId: st.id,
           name: st.name,
           email: st.email,
           grNumber: st.grNumber || st.studentId || "-",
@@ -722,11 +797,13 @@ exports.getQuizResults = async (req, res) => {
       averageScorePercentage = Math.round(sumPercentage / participatedCount);
     }
 
+    const questionsArr = Array.isArray(quiz.questions) ? quiz.questions : [];
+
     res.json({
       success: true,
       data: {
         quiz: {
-          id: quiz._id,
+          id: quiz.id,
           activityType: quiz.activityType,
           title: quiz.title,
           description: quiz.description,
@@ -734,11 +811,11 @@ exports.getQuizResults = async (req, res) => {
           section: secName,
           subject: quiz.subject,
           totalMarks: quiz.totalMarks,
-          itemCount: quiz.questions.length,
+          itemCount: questionsArr.length,
           startDate: quiz.startDate,
           endDate: quiz.endDate,
           timeLimit: quiz.timeLimit,
-          creatorName: quiz.createdBy?.name,
+          creatorName: quiz.creator?.name,
         },
         stats: {
           totalStudents: totalEnrolled,
@@ -761,18 +838,22 @@ exports.getPrincipalOverview = async (req, res) => {
   try {
     const { teacherId, standardId, sectionId, subject, activityType } = req.query;
 
-    let query = {};
-    if (teacherId) query.createdBy = teacherId;
-    if (standardId) query.standardId = standardId;
-    if (sectionId) query.sectionId = sectionId;
-    if (subject) query.subject = { $regex: new RegExp(`^${subject}$`, "i") };
-    if (activityType) query.activityType = activityType;
+    const where = {};
+    if (teacherId) where.createdBy = teacherId;
+    if (standardId) where.standardId = standardId;
+    if (sectionId) where.sectionId = sectionId;
+    if (subject) where.subject = { equals: subject, mode: "insensitive" };
+    if (activityType) where.activityType = activityType;
 
-    const quizzes = await Quiz.find(query)
-      .populate("createdBy", "name email")
-      .populate("standardId", "name")
-      .populate("sectionId", "name")
-      .sort({ createdAt: -1 });
+    const quizzes = await prisma.quiz.findMany({
+      where,
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
 
     const now = new Date();
 
@@ -787,7 +868,7 @@ exports.getPrincipalOverview = async (req, res) => {
       match_pair: 0,
     };
 
-    let totalActivities = quizzes.length;
+    const totalActivities = quizzes.length;
     let activeQuizzes = 0;
     let completedQuizzes = 0;
 
@@ -804,13 +885,16 @@ exports.getPrincipalOverview = async (req, res) => {
         if (isClosed) completedQuizzes++;
         else if (!isComingSoon) activeQuizzes++;
 
-        const submissions = await QuizSubmission.find({ quizId: quiz._id });
-        const stdName = quiz.standardId?.name;
-        const secName = quiz.sectionId?.name;
+        const submissions = await prisma.quizSubmission.findMany({ where: { quizId: quiz.id } });
+        const stdName = quiz.standard?.name;
+        const secName = quiz.section?.name;
 
         let totalEnrolled = 0;
         if (stdName && secName) {
-          const studentClass = await Class.findOne({ standard: stdName, section: secName });
+          const studentClass = await prisma.class.findFirst({
+            where: { standard: stdName, section: secName },
+            include: { students: { select: { id: true } } },
+          });
           if (studentClass && studentClass.students) {
             totalEnrolled = studentClass.students.length;
           }
@@ -823,10 +907,10 @@ exports.getPrincipalOverview = async (req, res) => {
         }
 
         return {
-          id: quiz._id,
+          id: quiz.id,
           activityType: type,
           title: quiz.title,
-          teacherName: quiz.createdBy?.name || "Teacher",
+          teacherName: quiz.creator?.name || "Teacher",
           standard: stdName || "-",
           section: secName || "-",
           subject: quiz.subject,
@@ -841,7 +925,7 @@ exports.getPrincipalOverview = async (req, res) => {
       })
     );
 
-    const totalParticipation = await QuizSubmission.countDocuments();
+    const totalParticipation = await prisma.quizSubmission.count();
 
     res.json({
       success: true,
@@ -867,17 +951,16 @@ exports.getPrincipalOverview = async (req, res) => {
 exports.deleteQuiz = async (req, res) => {
   try {
     const quizId = req.params.id;
-    const quiz = await Quiz.findById(quizId);
+    const quiz = await prisma.quiz.findUnique({ where: { id: quizId } });
     if (!quiz) {
       return res.status(404).json({ success: false, message: "Activity not found." });
     }
 
-    if (req.user.role === "teacher" && quiz.createdBy.toString() !== req.user._id.toString()) {
+    if (req.user.role === "teacher" && quiz.createdBy !== req.user.id) {
       return res.status(403).json({ success: false, message: "Unauthorized to delete this activity." });
     }
 
-    await Quiz.findByIdAndDelete(quizId);
-    await QuizSubmission.deleteMany({ quizId });
+    await prisma.quiz.delete({ where: { id: quizId } });
 
     res.json({ success: true, message: "Activity deleted successfully." });
   } catch (error) {

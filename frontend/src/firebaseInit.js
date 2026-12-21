@@ -1,22 +1,32 @@
 // Import the functions you need from the SDKs you need
 import { initializeApp } from "firebase/app";
+import { getAnalytics, isSupported as isAnalyticsSupported } from "firebase/analytics";
 import { getMessaging, getToken, onMessage } from "firebase/messaging";
 // TODO: Add SDKs for Firebase products that you want to use
 // https://firebase.google.com/docs/web/setup#available-libraries
 
 // Your web app's Firebase configuration
 const firebaseConfig = {
-  apiKey: "AIzaSyDzHMnsecGQ-x0waHrqjV4g0hjreoWx_LY",
-  authDomain: "homework-8991e.firebaseapp.com",
-  projectId: "homework-8991e",
-  storageBucket: "homework-8991e.firebasestorage.app",
-  messagingSenderId: "766063201557",
-  appId: "1:766063201557:web:97f73a209d53ce1a71ad1c",
-  measurementId: "G-T5YL6HGR69"
+  apiKey: "AIzaSyBHXGfH1KjcDTnra13SzoDHL8KaCyDLKTo",
+  authDomain: "studymat-32cb5.firebaseapp.com",
+  projectId: "studymat-32cb5",
+  storageBucket: "studymat-32cb5.firebasestorage.app",
+  messagingSenderId: "118304291168",
+  appId: "1:118304291168:web:aaa52a60e2f016c8ab0605",
+  measurementId: "G-WMZ3GTF2LG"
 };
 
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
+
+let analytics = null;
+isAnalyticsSupported()
+  .then((supported) => {
+    if (supported) {
+      analytics = getAnalytics(app);
+    }
+  })
+  .catch(() => {});
 
 // Initialize Firebase Cloud Messaging and get a reference to the service
 const messaging = getMessaging(app);
@@ -46,4 +56,4 @@ export const onMessageListener = (callback) => {
   });
 };
 
-export { messaging };
+export { app, analytics, messaging };

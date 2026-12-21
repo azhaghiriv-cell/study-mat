@@ -1,5 +1,5 @@
 const jwt = require("jsonwebtoken");
-const User = require("../models/User");
+const { prisma } = require("../config/prisma");
 
 const protect = async (req, res, next) => {
   let token;
@@ -12,11 +12,17 @@ const protect = async (req, res, next) => {
       token = req.headers.authorization.split(" ")[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-      req.user = await User.findById(decoded.userId).select("-password");
+      const user = await prisma.user.findUnique({
+        where: { id: decoded.userId },
+      });
 
-      if (!req.user) {
+      if (!user) {
         return res.status(401).json({ success: false, message: "Not authorized, user not found" });
       }
+
+      const { password, ...safeUser } = user;
+      safeUser._id = safeUser.id;
+      req.user = safeUser;
 
       // Check session version safely
       const userSessionVersion = req.user.sessionVersion || 1;
@@ -25,8 +31,7 @@ const protect = async (req, res, next) => {
         return res.status(401).json({ success: false, message: "Session expired or revoked" });
       }
 
-      // (Removed mandatory password change block for students)
-      next();
+      return next();
     } catch (error) {
       console.error(error);
       return res.status(401).json({ success: false, message: "Not authorized, token failed" });
@@ -43,36 +48,34 @@ const requireRole = (...roles) => {
     if (!req.user) {
       return res.status(401).json({ success: false, message: "Not authorized" });
     }
-    
-    // Normal role check
+
     if (roles.includes(req.user.role)) {
       return next();
     }
-    
+
     // Check Temporary Principal Access if "principal" role is required
     if (roles.includes("principal") && req.user.role === "teacher") {
-      const TemporaryPrincipalAccess = require("../models/TemporaryPrincipalAccess");
       const now = new Date();
-      
-      const activeAccess = await TemporaryPrincipalAccess.findOne({
-        teacherId: req.user._id,
-        status: { $nin: ["Revoked", "Expired"] },
-        startAt: { $lte: now },
-        expiresAt: { $gt: now }
+      const activeAccess = await prisma.temporaryPrincipalAccess.findFirst({
+        where: {
+          teacherId: req.user.id,
+          status: { notIn: ["Revoked", "Expired"] },
+          startAt: { lte: now },
+          expiresAt: { gt: now },
+        },
       });
-      
+
       if (activeAccess) {
-        req.user.isTempPrincipal = true; // Flag for restricted operations
+        req.user.isTempPrincipal = true;
         return next();
       }
     }
-    
+
     return res.status(403).json({ success: false, message: "Access denied" });
   };
 };
 
 const requireMainPrincipal = (req, res, next) => {
-  console.log("requireMainPrincipal hit!", "Role:", req.user?.role, "isTempPrincipal:", req.user?.isTempPrincipal);
   if (req.user && req.user.role === "principal" && !req.user.isTempPrincipal) {
     return next();
   }

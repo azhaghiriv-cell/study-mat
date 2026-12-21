@@ -1,17 +1,15 @@
-const LeaveRequest = require("../models/LeaveRequest");
-const Attendance = require("../models/Attendance");
-const Class = require("../models/Class");
-const SchoolCalendar = require("../models/SchoolCalendar");
+const { prisma } = require("../config/prisma");
+const { createNotification } = require("../services/notificationService");
 
 // Helper to check if a date is Sunday or a holiday
 const isHolidayDate = async (dateString) => {
   const reqDate = new Date(dateString);
   // Sunday check
   if (reqDate.getDay() === 0) return true;
-  
+
   // Check SchoolCalendar
   const dateObj = new Date(Date.UTC(reqDate.getFullYear(), reqDate.getMonth(), reqDate.getDate()));
-  const holiday = await SchoolCalendar.findOne({ date: dateObj, isHoliday: true });
+  const holiday = await prisma.schoolCalendar.findFirst({ where: { date: dateObj, isHoliday: true } });
   return !!holiday;
 };
 
@@ -21,45 +19,50 @@ const isHolidayDate = async (dateString) => {
 const createLeaveRequest = async (req, res) => {
   try {
     const { date, reason } = req.body;
-    const studentId = req.user._id;
+    const studentId = req.user.id;
 
     if (!reason || reason.trim().length === 0) {
       return res.status(400).json({ success: false, message: "Leave reason is required." });
     }
 
-    const studentClass = await Class.findOne({ students: studentId });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: studentId } } },
+    });
     if (!studentClass) {
       return res.status(400).json({ success: false, message: "You don't belong to any class" });
     }
 
     const reqDate = new Date(date);
-    reqDate.setHours(0,0,0,0);
+    reqDate.setHours(0, 0, 0, 0);
 
     if (await isHolidayDate(date)) {
       return res.status(400).json({ success: false, message: "Leave request is not required because this is a holiday." });
     }
 
-    const newRequest = await LeaveRequest.create({
-      studentId,
-      classId: studentClass._id,
-      date: reqDate,
-      reason
+    const newRequest = await prisma.leaveRequest.create({
+      data: {
+        studentId,
+        classId: studentClass.id,
+        date: reqDate,
+        reason,
+      },
     });
 
     res.status(201).json({ success: true, message: "Leave request submitted", data: newRequest });
 
-    const { createNotification } = require("../services/notificationService");
-    createNotification({
-      recipientId: studentClass.teacherId,
-      senderId: studentId,
-      type: "leave_requested",
-      title: "New Leave Request",
-      message: `${req.user.name} requested leave for ${new Date(date).toLocaleDateString()}.`,
-      relatedId: newRequest._id,
-      relatedModel: "LeaveRequest"
-    });
+    if (studentClass.teacherId) {
+      createNotification({
+        recipientId: studentClass.teacherId,
+        senderId: studentId,
+        type: "leave_requested",
+        title: "New Leave Request",
+        message: `${req.user.name} requested leave for ${new Date(date).toLocaleDateString()}.`,
+        relatedId: newRequest.id,
+        relatedModel: "LeaveRequest",
+      });
+    }
   } catch (error) {
-    if (error.code === 11000) {
+    if (error.code === "P2002") {
       return res.status(400).json({ success: false, message: "You already have a leave request for this date" });
     }
     res.status(500).json({ success: false, message: error.message });
@@ -71,11 +74,22 @@ const createLeaveRequest = async (req, res) => {
 // @access  Private (Student only)
 const getMyLeaveRequests = async (req, res) => {
   try {
-    const requests = await LeaveRequest.find({ studentId: req.user._id })
-      .populate("reviewedBy", "name")
-      .populate("classId", "className")
-      .sort({ date: -1 });
-    res.json({ success: true, data: requests });
+    const requests = await prisma.leaveRequest.findMany({
+      where: { studentId: req.user.id },
+      include: {
+        reviewer: { select: { id: true, name: true } },
+        class: { select: { id: true, className: true } },
+      },
+      orderBy: { date: "desc" },
+    });
+
+    const formatted = requests.map((r) => ({
+      ...r,
+      reviewedBy: r.reviewer ? { ...r.reviewer, _id: r.reviewer.id } : r.reviewedBy,
+      classId: r.class ? { ...r.class, _id: r.class.id } : r.classId,
+    }));
+
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -86,29 +100,43 @@ const getMyLeaveRequests = async (req, res) => {
 // @access  Private (Teacher only)
 const getTeacherLeaveRequests = async (req, res) => {
   try {
-    const teacherClasses = await Class.find({ teacherId: req.user._id }).select("_id");
-    const classIds = teacherClasses.map(c => c._id);
+    const teacherClasses = await prisma.class.findMany({
+      where: { teacherId: req.user.id },
+      select: { id: true },
+    });
+    const classIds = teacherClasses.map((c) => c.id);
 
     const { status } = req.query;
-    const query = { classId: { $in: classIds } };
+    const where = { classId: { in: classIds } };
 
     if (status === "history") {
-      query.status = { $in: ["approved", "rejected"] };
+      where.status = { in: ["approved", "rejected"] };
     } else if (status === "approved" || status === "rejected") {
-      query.status = status;
+      where.status = status;
     } else if (status === "all") {
       // no status filter
     } else {
-      query.status = "pending";
+      where.status = "pending";
     }
 
-    const requests = await LeaveRequest.find(query)
-      .populate("studentId", "name studentId email profilePic")
-      .populate("classId", "className")
-      .populate("reviewedBy", "name")
-      .sort({ createdAt: -1 });
-      
-    res.json({ success: true, data: requests });
+    const requests = await prisma.leaveRequest.findMany({
+      where,
+      include: {
+        student: { select: { id: true, name: true, studentId: true, email: true, profilePic: true } },
+        class: { select: { id: true, className: true } },
+        reviewer: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    const formatted = requests.map((r) => ({
+      ...r,
+      studentId: r.student ? { ...r.student, _id: r.student.id } : r.studentId,
+      classId: r.class ? { ...r.class, _id: r.class.id } : r.classId,
+      reviewedBy: r.reviewer ? { ...r.reviewer, _id: r.reviewer.id } : r.reviewedBy,
+    }));
+
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -119,51 +147,69 @@ const getTeacherLeaveRequests = async (req, res) => {
 // @access  Private (Teacher only)
 const approveLeaveRequest = async (req, res) => {
   try {
-    const request = await LeaveRequest.findById(req.params.id).populate("classId");
+    const request = await prisma.leaveRequest.findUnique({
+      where: { id: req.params.id },
+      include: { class: true },
+    });
     if (!request) {
       return res.status(404).json({ success: false, message: "Request not found" });
     }
 
-    if (request.classId.teacherId.toString() !== req.user._id.toString()) {
+    if (request.class.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
     const comment = (req.body.comment || req.body.teacherComment || "").trim();
 
-    request.status = "approved";
-    request.reviewedBy = req.user._id;
-    request.reviewedAt = Date.now();
-    if (comment) {
-      request.comment = comment;
-    }
-    await request.save();
+    const updatedRequest = await prisma.leaveRequest.update({
+      where: { id: request.id },
+      data: {
+        status: "approved",
+        reviewedBy: req.user.id,
+        reviewedAt: new Date(),
+        ...(comment ? { comment } : {}),
+      },
+    });
 
     // Upsert attendance record to Leave
-    await Attendance.updateOne(
-      { studentId: request.studentId, classId: request.classId._id, date: request.date },
-      {
-        $set: {
-          status: "leave",
-          markedBy: req.user._id,
-          leaveRequestId: request._id,
-          markedAt: Date.now()
-        }
+    await prisma.attendance.upsert({
+      where: {
+        studentId_classId_date_session: {
+          studentId: request.studentId,
+          classId: request.class.id,
+          date: request.date,
+          session: "MORNING",
+        },
       },
-      { upsert: true }
-    );
+      update: {
+        status: "leave",
+        markedBy: req.user.id,
+        leaveRequestId: request.id,
+        markedAt: new Date(),
+      },
+      create: {
+        studentId: request.studentId,
+        classId: request.class.id,
+        date: request.date,
+        session: "MORNING",
+        status: "leave",
+        markedBy: req.user.id,
+        leaveRequestId: request.id,
+        markedAt: new Date(),
+      },
+    });
 
-    res.json({ success: true, message: "Leave request approved", data: request });
+    res.json({ success: true, message: "Leave request approved", data: updatedRequest });
 
     const noteText = comment ? ` Note: "${comment}"` : "";
-    const { createNotification } = require("../services/notificationService");
     createNotification({
       recipientId: request.studentId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "leave_approved",
       title: "Leave Approved",
       message: `Your leave request for ${new Date(request.date).toLocaleDateString()} has been approved.${noteText}`,
-      relatedId: request._id,
-      relatedModel: "LeaveRequest"
+      relatedId: request.id,
+      relatedModel: "LeaveRequest",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -175,37 +221,41 @@ const approveLeaveRequest = async (req, res) => {
 // @access  Private (Teacher only)
 const rejectLeaveRequest = async (req, res) => {
   try {
-    const request = await LeaveRequest.findById(req.params.id).populate("classId");
+    const request = await prisma.leaveRequest.findUnique({
+      where: { id: req.params.id },
+      include: { class: true },
+    });
     if (!request) {
       return res.status(404).json({ success: false, message: "Request not found" });
     }
 
-    if (request.classId.teacherId.toString() !== req.user._id.toString()) {
+    if (request.class.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
     const comment = (req.body.comment || req.body.teacherComment || "").trim();
 
-    request.status = "rejected";
-    request.reviewedBy = req.user._id;
-    request.reviewedAt = Date.now();
-    if (comment) {
-      request.comment = comment;
-    }
-    await request.save();
+    const updatedRequest = await prisma.leaveRequest.update({
+      where: { id: request.id },
+      data: {
+        status: "rejected",
+        reviewedBy: req.user.id,
+        reviewedAt: new Date(),
+        ...(comment ? { comment } : {}),
+      },
+    });
 
-    res.json({ success: true, message: "Leave request rejected", data: request });
+    res.json({ success: true, message: "Leave request rejected", data: updatedRequest });
 
     const noteText = comment ? ` Note: "${comment}"` : "";
-    const { createNotification } = require("../services/notificationService");
     createNotification({
       recipientId: request.studentId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "leave_rejected",
       title: "Leave Rejected",
       message: `Your leave request for ${new Date(request.date).toLocaleDateString()} has been rejected.${noteText}`,
-      relatedId: request._id,
-      relatedModel: "LeaveRequest"
+      relatedId: request.id,
+      relatedModel: "LeaveRequest",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

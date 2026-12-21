@@ -1,5 +1,4 @@
-const Class = require("../models/Class");
-const User = require("../models/User");
+const { prisma } = require("../config/prisma");
 
 // @desc    Create a new class
 // @route   POST /api/classes
@@ -7,7 +6,7 @@ const User = require("../models/User");
 const createClass = async (req, res) => {
   try {
     const { standard, section } = req.body;
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
 
     if (!standard || !section) {
       return res.status(400).json({ success: false, message: "Standard and section are required" });
@@ -16,17 +15,19 @@ const createClass = async (req, res) => {
     const className = `${standard} - ${section}`;
 
     // Prevent duplicate class creation by the same teacher
-    const classExists = await Class.findOne({ teacherId, className });
+    const classExists = await prisma.class.findFirst({ where: { teacherId, className } });
     if (classExists) {
       return res.status(400).json({ success: false, message: "This class already exists." });
     }
 
-    const newClass = await Class.create({
-      standard,
-      section,
-      className,
-      teacherId,
-      status: "active",
+    const newClass = await prisma.class.create({
+      data: {
+        standard,
+        section,
+        className,
+        teacherId,
+        status: "active",
+      },
     });
 
     res.status(201).json({ success: true, message: "Class created successfully", data: newClass });
@@ -40,42 +41,49 @@ const createClass = async (req, res) => {
 // @access  Private (Teacher only)
 const getMyClasses = async (req, res) => {
   try {
-    const TeacherAssignment = require("../models/TeacherAssignment");
-    const Standard = require("../models/Standard");
-    const Section = require("../models/Section");
-
     // Get assignments for this teacher
-    const assignments = await TeacherAssignment.find({ teacherId: req.user._id })
-      .populate("standardId")
-      .populate("sectionId");
+    const assignments = await prisma.teacherAssignment.findMany({
+      where: { teacherId: req.user.id },
+      include: {
+        standard: true,
+        section: true,
+      },
+    });
 
     // Build an array of class conditions to match against the Class model
-    const classConditions = assignments.map(a => {
-      return [
-        { standardId: a.standardId?._id, sectionId: a.sectionId?._id },
-        { standard: a.standardId?.name, section: a.sectionId?.name } // legacy fallback
-      ];
-    }).flat().filter(c => (c.standardId && c.sectionId) || (c.standard && c.section));
+    const classConditions = assignments
+      .map((a) => {
+        const conds = [];
+        if (a.standard?.id && a.section?.id) {
+          conds.push({ standardId: a.standard.id, sectionId: a.section.id });
+        }
+        if (a.standard?.name && a.section?.name) {
+          conds.push({ standard: a.standard.name, section: a.section.name }); // legacy fallback
+        }
+        return conds;
+      })
+      .flat();
 
     // Query Class model: either they are the Class Teacher OR they have a subject assignment
-    let query = { teacherId: req.user._id };
-    if (classConditions.length > 0) {
-      query = {
-        $or: [
-          { teacherId: req.user._id },
-          ...classConditions
-        ]
-      };
-    }
+    const where =
+      classConditions.length > 0
+        ? { OR: [{ teacherId: req.user.id }, ...classConditions] }
+        : { teacherId: req.user.id };
 
-    let classes = await Class.find(query).populate('students', '_id role').populate('classLeader', '_id name');
-    
-    // Filter out invalid/deleted student IDs
-    classes = classes.map(c => {
-      const cls = c.toObject();
-      cls.students = cls.students.filter(s => s && s.role === 'student');
-      return cls;
+    const rawClasses = await prisma.class.findMany({
+      where,
+      include: {
+        students: { select: { id: true, role: true } },
+        leader: { select: { id: true, name: true } },
+      },
     });
+
+    // Filter out invalid/deleted student IDs and format leader
+    const classes = rawClasses.map(({ leader, ...cls }) => ({
+      ...cls,
+      classLeader: leader || cls.classLeader,
+      students: cls.students.filter((s) => s && s.role === "student"),
+    }));
 
     res.json({ success: true, data: classes });
   } catch (error) {
@@ -88,52 +96,73 @@ const getMyClasses = async (req, res) => {
 // @access  Private (Student only)
 const getStudentClass = async (req, res) => {
   try {
-    let targetStudentId = req.user._id;
+    let targetStudentId = req.user.id;
 
-    if (req.user.role === 'parent') {
-      const parentUser = await User.findById(req.user._id);
+    if (req.user.role === "parent") {
+      const parentUser = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        include: { children: { select: { id: true } } },
+      });
       if (!parentUser || !parentUser.children || parentUser.children.length === 0) {
         return res.status(404).json({ success: false, message: "No children linked to your account." });
       }
-      targetStudentId = req.query.studentId || parentUser.children[0];
-      
+      const childIds = parentUser.children.map((c) => c.id);
+      targetStudentId = req.query.studentId || childIds[0];
+
       // Ensure the requested studentId is actually a child of this parent
-      if (req.query.studentId && !parentUser.children.map(id => id.toString()).includes(req.query.studentId)) {
+      if (req.query.studentId && !childIds.includes(req.query.studentId)) {
         return res.status(403).json({ success: false, message: "Unauthorized access to this student's class." });
       }
     }
 
-    const studentClass = await Class.findOne({ students: targetStudentId }).populate("teacherId", "name email");
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: targetStudentId } } },
+      include: {
+        teacher: { select: { id: true, name: true, email: true } },
+        students: { select: { id: true, name: true } },
+        leader: { select: { id: true, name: true } },
+      },
+    });
     if (!studentClass) {
       return res.status(404).json({ success: false, message: "No class joined yet." });
     }
-    
-    // For student privacy, don't populate all student details, maybe just count or basic info
-    const populatedClass = await Class.findById(studentClass._id)
-      .populate("teacherId", "name email")
-      .populate("students", "name")
-      .populate("classLeader", "name _id");
 
-    const Standard = require("../models/Standard");
-    const Section = require("../models/Section");
-    const TeacherAssignment = require("../models/TeacherAssignment");
+    const { teacher, leader, ...restClass } = studentClass;
+    const populatedClass = {
+      ...restClass,
+      teacherId: teacher || restClass.teacherId,
+      classLeader: leader || restClass.classLeader,
+    };
 
-    const standardDoc = await Standard.findOne({ name: studentClass.standard });
-    
+    const standardDoc = await prisma.standard.findUnique({
+      where: { name: studentClass.standard },
+    });
+
     let sectionDoc = null;
     if (standardDoc) {
-      sectionDoc = await Section.findOne({ name: studentClass.section, standardId: standardDoc._id });
+      sectionDoc = await prisma.section.findFirst({
+        where: { name: studentClass.section, standardId: standardDoc.id },
+      });
     }
 
     let staff = [];
     if (standardDoc && sectionDoc) {
-      staff = await TeacherAssignment.find({
-        standardId: standardDoc._id,
-        sectionId: sectionDoc._id,
-      }).populate("teacherId", "name");
+      const rawStaff = await prisma.teacherAssignment.findMany({
+        where: {
+          standardId: standardDoc.id,
+          sectionId: sectionDoc.id,
+        },
+        include: {
+          teacher: { select: { id: true, name: true } },
+        },
+      });
+      staff = rawStaff.map(({ teacher: t, ...a }) => ({
+        ...a,
+        teacherId: t || a.teacherId,
+      }));
     }
 
-    res.json({ success: true, data: populatedClass, staff: staff });
+    res.json({ success: true, data: populatedClass, staff });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -144,7 +173,17 @@ const getStudentClass = async (req, res) => {
 // @access  Private (Principal only)
 const getAllClasses = async (req, res) => {
   try {
-    const classes = await Class.find().populate("teacherId", "name email").populate("classLeader", "name _id");
+    const rawClasses = await prisma.class.findMany({
+      include: {
+        teacher: { select: { id: true, name: true, email: true } },
+        leader: { select: { id: true, name: true } },
+      },
+    });
+    const classes = rawClasses.map(({ teacher, leader, ...cls }) => ({
+      ...cls,
+      teacherId: teacher || cls.teacherId,
+      classLeader: leader || cls.classLeader,
+    }));
     res.json({ success: true, data: classes });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -156,7 +195,16 @@ const getAllClasses = async (req, res) => {
 // @access  Private (Student only)
 const getAvailableClasses = async (req, res) => {
   try {
-    const classes = await Class.find({ status: "active" }).populate("teacherId", "name");
+    const rawClasses = await prisma.class.findMany({
+      where: { status: "active" },
+      include: {
+        teacher: { select: { id: true, name: true } },
+      },
+    });
+    const classes = rawClasses.map(({ teacher, ...cls }) => ({
+      ...cls,
+      teacherId: teacher || cls.teacherId,
+    }));
     res.json({ success: true, data: classes });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -169,10 +217,28 @@ const getAvailableClasses = async (req, res) => {
 const getClassById = async (req, res) => {
   try {
     const classId = req.params.id;
-    const classData = await Class.findById(classId)
-      .populate("teacherId", "name email")
-      .populate("students", "name email phone address studentId grNumber profilePic gender dateOfBirth contactDetails")
-      .populate("classLeader", "name _id");
+    const classData = await prisma.class.findUnique({
+      where: { id: classId },
+      include: {
+        teacher: { select: { id: true, name: true, email: true } },
+        students: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            address: true,
+            studentId: true,
+            grNumber: true,
+            profilePic: true,
+            gender: true,
+            dateOfBirth: true,
+            contactDetails: true,
+          },
+        },
+        leader: { select: { id: true, name: true } },
+      },
+    });
 
     if (!classData) {
       return res.status(404).json({ success: false, message: "Class not found" });
@@ -182,20 +248,22 @@ const getClassById = async (req, res) => {
     if (req.user.role === "teacher") {
       let hasAccess = false;
       // Check if they are the primary class teacher
-      if (classData.teacherId && classData.teacherId._id.toString() === req.user._id.toString()) {
+      if (classData.teacher && classData.teacher.id === req.user.id) {
         hasAccess = true;
       } else {
         // Check if they are assigned as a subject teacher
-        const TeacherAssignment = require("../models/TeacherAssignment");
-        const assignments = await TeacherAssignment.find({ teacherId: req.user._id })
-          .populate("standardId", "name")
-          .populate("sectionId", "name");
-        
-        hasAccess = assignments.some(a => 
-          (a.standardId?._id?.toString() === classData.standardId?.toString() && 
-           a.sectionId?._id?.toString() === classData.sectionId?.toString()) ||
-          (a.standardId?.name === classData.standard && 
-           a.sectionId?.name === classData.section)
+        const assignments = await prisma.teacherAssignment.findMany({
+          where: { teacherId: req.user.id },
+          include: {
+            standard: { select: { id: true, name: true } },
+            section: { select: { id: true, name: true } },
+          },
+        });
+
+        hasAccess = assignments.some(
+          (a) =>
+            (a.standard?.id === classData.standardId && a.section?.id === classData.sectionId) ||
+            (a.standard?.name === classData.standard && a.section?.name === classData.section)
         );
       }
 
@@ -204,59 +272,66 @@ const getClassById = async (req, res) => {
       }
     }
 
-    if (req.user.role === "student" && !classData.students.some(s => s._id.toString() === req.user._id.toString())) {
+    if (req.user.role === "student" && !classData.students.some((s) => s.id === req.user.id)) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    const Attendance = require("../models/Attendance");
-    const ExamMark = require("../models/ExamMark");
-    const HomeworkSubmission = require("../models/HomeworkSubmission");
-
     // Add parent info & summary scores to students
-    const studentsWithParents = await Promise.all(classData.students.map(async (student) => {
-      const parent = await User.findOne({ role: 'parent', children: student._id });
+    const studentsWithParents = await Promise.all(
+      classData.students.map(async (student) => {
+        const parent = await prisma.user.findFirst({
+          where: { role: "parent", children: { some: { id: student.id } } },
+        });
 
-      // Compute quick attendance %
-      const attRecords = await Attendance.find({ studentId: student._id });
-      const totalAtt = attRecords.length;
-      const presentAtt = attRecords.filter(a => a.status === 'present').length;
-      const attendancePercentage = totalAtt > 0 ? Math.round((presentAtt / totalAtt) * 100) : 100;
+        // Compute quick attendance %
+        const attRecords = await prisma.attendance.findMany({ where: { studentId: student.id } });
+        const totalAtt = attRecords.length;
+        const presentAtt = attRecords.filter((a) => a.status === "present").length;
+        const attendancePercentage = totalAtt > 0 ? Math.round((presentAtt / totalAtt) * 100) : 100;
 
-      // Compute quick academic % (Avg of exam marks & homework submissions)
-      const examMarks = await ExamMark.find({ studentId: student._id });
-      const hwSubs = await HomeworkSubmission.find({ studentId: student._id, marks: { $ne: null } });
+        // Compute quick academic % (Avg of exam marks & homework submissions)
+        const examMarks = await prisma.examMark.findMany({ where: { studentId: student.id } });
+        const hwSubs = await prisma.homeworkSubmission.findMany({
+          where: { studentId: student.id, marks: { not: null } },
+        });
 
-      let totalPctSum = 0;
-      let count = 0;
+        let totalPctSum = 0;
+        let count = 0;
 
-      examMarks.forEach(em => {
-        if (!em.isAbsent && em.marksObtained !== undefined) {
-          totalPctSum += em.marksObtained; // assuming 100 max
-          count++;
-        }
-      });
+        examMarks.forEach((em) => {
+          if (!em.isAbsent && em.marksObtained !== undefined && em.marksObtained !== null) {
+            totalPctSum += em.marksObtained; // assuming 100 max
+            count++;
+          }
+        });
 
-      hwSubs.forEach(hw => {
-        if (hw.marks !== undefined && hw.maxMarks > 0) {
-          totalPctSum += Math.round((hw.marks / hw.maxMarks) * 100);
-          count++;
-        }
-      });
+        hwSubs.forEach((hw) => {
+          if (hw.marks !== undefined && hw.marks !== null && hw.maxMarks > 0) {
+            totalPctSum += Math.round((hw.marks / hw.maxMarks) * 100);
+            count++;
+          }
+        });
 
-      const academicScore = count > 0 ? Math.round(totalPctSum / count) : 100;
+        const academicScore = count > 0 ? Math.round(totalPctSum / count) : 100;
 
-      return {
-        ...student.toObject(),
-        parentName: parent ? parent.name : (student.contactDetails?.parentName || null),
-        parentPhone: parent ? parent.phone : (student.contactDetails?.parentPhone || null),
-        address: student.address || (parent ? parent.address : null),
-        attendancePercentage,
-        academicScore,
-      };
-    }));
-    
-    const enhancedClassData = classData.toObject();
-    enhancedClassData.students = studentsWithParents;
+        return {
+          ...student,
+          parentName: parent ? parent.name : student.contactDetails?.parentName || null,
+          parentPhone: parent ? parent.phone : student.contactDetails?.parentPhone || null,
+          address: student.address || (parent ? parent.address : null),
+          attendancePercentage,
+          academicScore,
+        };
+      })
+    );
+
+    const { teacher, leader, ...restClass } = classData;
+    const enhancedClassData = {
+      ...restClass,
+      teacherId: teacher || restClass.teacherId,
+      classLeader: leader || restClass.classLeader,
+      students: studentsWithParents,
+    };
 
     res.json({ success: true, data: enhancedClassData });
   } catch (error) {
@@ -269,21 +344,27 @@ const getClassById = async (req, res) => {
 // @access  Private (Student only)
 const leaveClass = async (req, res) => {
   try {
-    const studentClass = await Class.findOne({ students: req.user._id });
-    
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: req.user.id } } },
+    });
+
     if (!studentClass) {
       return res.status(400).json({ success: false, message: "You are not a member of any class" });
     }
 
-    studentClass.students = studentClass.students.filter(
-      (studentId) => studentId.toString() !== req.user._id.toString()
-    );
-    
-    await studentClass.save();
-    
+    await prisma.class.update({
+      where: { id: studentClass.id },
+      data: {
+        students: {
+          disconnect: { id: req.user.id },
+        },
+      },
+    });
+
     // We should also remove the approved request
-    const ClassJoinRequest = require("../models/ClassJoinRequest");
-    await ClassJoinRequest.deleteMany({ studentId: req.user._id, classId: studentClass._id });
+    await prisma.classJoinRequest.deleteMany({
+      where: { studentId: req.user.id, classId: studentClass.id },
+    });
 
     res.json({ success: true, message: "Left class successfully" });
   } catch (error) {
@@ -297,16 +378,13 @@ const leaveClass = async (req, res) => {
 const deleteClass = async (req, res) => {
   try {
     const classId = req.params.id;
-    const classToDelete = await Class.findById(classId);
+    const classToDelete = await prisma.class.findUnique({ where: { id: classId } });
 
     if (!classToDelete) {
       return res.status(404).json({ success: false, message: "Class not found" });
     }
 
-    // Optional: add logic here to delete or update related records if needed
-    // e.g., TeacherAssignments, Homework, etc.
-    
-    await Class.findByIdAndDelete(classId);
+    await prisma.class.delete({ where: { id: classId } });
 
     res.json({ success: true, message: "Class deleted successfully" });
   } catch (error) {

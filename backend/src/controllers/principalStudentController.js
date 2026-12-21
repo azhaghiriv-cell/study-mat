@@ -1,18 +1,4 @@
-const User = require("../models/User");
-const Class = require("../models/Class");
-const Attendance = require("../models/Attendance");
-const Homework = require("../models/Homework");
-const HomeworkSubmission = require("../models/HomeworkSubmission");
-const Test = require("../models/Test");
-const TestSubmission = require("../models/TestSubmission");
-const ExamMark = require("../models/ExamMark");
-const Exam = require("../models/Exam");
-const Project = require("../models/Project");
-const ProjectSubmission = require("../models/ProjectSubmission");
-const Quiz = require("../models/Quiz");
-const QuizSubmission = require("../models/QuizSubmission");
-const Standard = require("../models/Standard");
-const Section = require("../models/Section");
+const { prisma } = require("../config/prisma");
 
 // Helper to compute grade from percentage
 const getGrade = (percentage) => {
@@ -33,7 +19,9 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     const { studentId } = req.params;
 
     // 1. Fetch Student User Record
-    const student = await User.findById(studentId).select("-password");
+    const student = await prisma.user.findUnique({
+      where: { id: studentId },
+    });
     if (!student || student.role !== "student") {
       return res.status(404).json({
         success: false,
@@ -50,14 +38,19 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     }
 
     // 2. Fetch Class where Student is enrolled
-    const studentClass = await Class.findOne({ students: studentId }).populate("teacherId", "name email phone");
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: studentId } } },
+      include: { teacher: { select: { id: true, name: true, email: true, phone: true } } },
+    });
 
     let standardDoc = null;
     let sectionDoc = null;
     if (studentClass) {
-      standardDoc = await Standard.findOne({ name: studentClass.standard });
+      standardDoc = await prisma.standard.findUnique({ where: { name: studentClass.standard } });
       if (standardDoc) {
-        sectionDoc = await Section.findOne({ name: studentClass.section, standardId: standardDoc._id });
+        sectionDoc = await prisma.section.findFirst({
+          where: { name: studentClass.section, standardId: standardDoc.id },
+        });
       }
     }
 
@@ -74,23 +67,65 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
       quizSubmissions,
       assignedQuizzes
     ] = await Promise.all([
-      Attendance.find({ studentId }).sort({ date: -1 }),
-      studentClass ? Homework.find({ classId: studentClass._id }).sort({ createdAt: -1 }) : [],
-      HomeworkSubmission.find({ studentId }).populate("homeworkId"),
-      studentClass ? Test.find({ classId: studentClass._id }).sort({ createdAt: -1 }) : [],
-      TestSubmission.find({ studentId }).populate("testId"),
-      ExamMark.find({ studentId }).populate("examId").populate("subjectId", "name").populate("teacherId", "name"),
-      studentClass ? Project.find({ classId: studentClass._id }).sort({ createdAt: -1 }) : [],
-      ProjectSubmission.find({ studentId }).populate("projectId"),
-      QuizSubmission.find({ studentId }).populate({
-        path: "quizId",
-        populate: [
-          { path: "standardId", select: "name" },
-          { path: "sectionId", select: "name" }
-        ]
-      }).sort({ submittedAt: -1 }),
+      prisma.attendance.findMany({ where: { studentId }, orderBy: { date: "desc" } }),
+      studentClass
+        ? prisma.homework.findMany({
+            where: { classId: studentClass.id },
+            include: { subject: { select: { name: true } } },
+            orderBy: { createdAt: "desc" },
+          })
+        : [],
+      prisma.homeworkSubmission.findMany({
+        where: { studentId },
+        include: { homework: { include: { subject: { select: { name: true } } } } },
+      }),
+      studentClass
+        ? prisma.test.findMany({
+            where: { classId: studentClass.id },
+            include: { subject: { select: { name: true } } },
+            orderBy: { createdAt: "desc" },
+          })
+        : [],
+      prisma.testSubmission.findMany({
+        where: { studentId },
+        include: { test: true },
+      }),
+      prisma.examMark.findMany({
+        where: { studentId },
+        include: {
+          exam: true,
+          subject: { select: { name: true } },
+          teacher: { select: { name: true } },
+        },
+      }),
+      studentClass
+        ? prisma.project.findMany({
+            where: { classId: studentClass.id },
+            include: { subject: { select: { name: true } } },
+            orderBy: { createdAt: "desc" },
+          })
+        : [],
+      prisma.projectSubmission.findMany({
+        where: { studentId },
+        include: { project: { include: { subject: { select: { name: true } } } } },
+      }),
+      prisma.quizSubmission.findMany({
+        where: { studentId },
+        include: {
+          quiz: {
+            include: {
+              standard: { select: { name: true } },
+              section: { select: { name: true } },
+            },
+          },
+        },
+        orderBy: { submittedAt: "desc" },
+      }),
       (standardDoc && sectionDoc)
-        ? Quiz.find({ standardId: standardDoc._id, sectionId: sectionDoc._id }).sort({ createdAt: -1 })
+        ? prisma.quiz.findMany({
+            where: { standardId: standardDoc.id, sectionId: sectionDoc.id },
+            orderBy: { createdAt: "desc" },
+          })
         : []
     ]);
 
@@ -134,13 +169,13 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     // ----------------------------------------------------
     const hwSubmissionMap = {};
     homeworkSubmissions.forEach((sub) => {
-      if (sub.homeworkId) {
-        hwSubmissionMap[sub.homeworkId._id.toString()] = sub;
+      if (sub.homework) {
+        hwSubmissionMap[sub.homework.id] = sub;
       }
     });
 
     const homeworkList = allHomework.map((hw) => {
-      const sub = hwSubmissionMap[hw._id.toString()];
+      const sub = hwSubmissionMap[hw.id];
       let submissionStatus = "pending";
       let submittedAt = null;
       let marksObtained = null;
@@ -150,16 +185,16 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
       if (sub) {
         submissionStatus = sub.status === "approved" ? "completed" : sub.status;
         submittedAt = sub.submittedAt;
-        marksObtained = sub.marks !== undefined ? sub.marks : null;
+        marksObtained = sub.marks !== undefined && sub.marks !== null ? sub.marks : null;
         feedback = sub.feedback || "";
       } else if (new Date() > new Date(hw.dueDate)) {
         submissionStatus = "late_unsubmitted";
       }
 
       return {
-        homeworkId: hw._id,
+        homeworkId: hw.id,
         title: hw.title,
-        subject: hw.subject || "General",
+        subject: hw.subject?.name || "General",
         assignedDate: hw.createdAt,
         dueDate: hw.dueDate,
         status: submissionStatus,
@@ -182,8 +217,8 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     // ----------------------------------------------------
     const testSubMap = {};
     testSubmissions.forEach((sub) => {
-      if (sub.testId) {
-        testSubMap[sub.testId._id.toString()] = sub;
+      if (sub.test) {
+        testSubMap[sub.test.id] = sub;
       }
     });
 
@@ -191,7 +226,7 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     let gradedTestCount = 0;
 
     const testList = allTests.map((test) => {
-      const sub = testSubMap[test._id.toString()];
+      const sub = testSubMap[test.id];
       const marksObtained = sub ? sub.marks : null;
       const maxMarks = test.maxMarks || 100;
       const percentage = (marksObtained !== null && maxMarks > 0)
@@ -204,9 +239,9 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
       }
 
       return {
-        testId: test._id,
+        testId: test.id,
         title: test.title,
-        subject: test.subject || "General",
+        subject: test.subject?.name || "General",
         date: test.testDate || test.createdAt,
         marksObtained,
         maxMarks,
@@ -225,7 +260,7 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     let gradedExamCount = 0;
 
     const examList = examMarks.map((em) => {
-      const maxMarks = em.examId?.maxMarks || 100;
+      const maxMarks = em.exam?.maxMarks || 100;
       const marksObtained = em.isAbsent ? 0 : em.marksObtained;
       const percentage = maxMarks > 0 ? Math.round((marksObtained / maxMarks) * 100) : 0;
 
@@ -235,10 +270,10 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
       }
 
       return {
-        examMarkId: em._id,
-        examName: em.examId?.name || "Term Exam",
-        subject: em.subjectId?.name || em.subject || "General",
-        teacherName: em.teacherId?.name || "Class Teacher",
+        examMarkId: em.id,
+        examName: em.exam?.examName || em.exam?.name || "Term Exam",
+        subject: em.subject?.name || "General",
+        teacherName: em.teacher?.name || "Class Teacher",
         marksObtained,
         maxMarks,
         isAbsent: em.isAbsent,
@@ -256,8 +291,8 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     // ----------------------------------------------------
     const projSubMap = {};
     projectSubmissions.forEach((sub) => {
-      if (sub.projectId) {
-        projSubMap[sub.projectId._id.toString()] = sub;
+      if (sub.project) {
+        projSubMap[sub.project.id] = sub;
       }
     });
 
@@ -265,7 +300,7 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     let gradedProjCount = 0;
 
     const projectList = allProjects.map((proj) => {
-      const sub = projSubMap[proj._id.toString()];
+      const sub = projSubMap[proj.id];
       const marksObtained = sub ? sub.marks : null;
       const maxMarks = proj.maxMarks || 100;
       const percentage = (marksObtained !== null && maxMarks > 0)
@@ -278,9 +313,9 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
       }
 
       return {
-        projectId: proj._id,
+        projectId: proj.id,
         title: proj.title,
-        subject: proj.subject || "General",
+        subject: proj.subject?.name || "General",
         assignedDate: proj.createdAt,
         dueDate: proj.dueDate,
         submittedAt: sub ? sub.submittedAt : null,
@@ -317,7 +352,7 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
 
     let totalQuizPctSum = 0;
     const recentActivityAttempts = quizSubmissions.map((sub) => {
-      const quiz = sub.quizId;
+      const quiz = sub.quiz;
       const type = quiz ? (quiz.activityType || "quiz") : "quiz";
 
       if (categoryCounts[type]) {
@@ -329,7 +364,7 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
       totalQuizPctSum += sub.percentage;
 
       return {
-        submissionId: sub._id,
+        submissionId: sub.id,
         title: quiz ? quiz.title : "Fun Activity",
         activityType: type,
         subject: quiz ? quiz.subject : "General",
@@ -378,12 +413,12 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
 
     // Homework events
     homeworkSubmissions.forEach((sub) => {
-      if (sub.submittedAt && sub.homeworkId) {
+      if (sub.submittedAt && sub.homework) {
         timelineEvents.push({
-          id: `hw-${sub._id}`,
+          id: `hw-${sub.id}`,
           type: "homework",
-          title: `Submitted Homework: ${sub.homeworkId.title}`,
-          subtitle: `Subject: ${sub.homeworkId.subject || "General"}`,
+          title: `Submitted Homework: ${sub.homework.title}`,
+          subtitle: `Subject: ${sub.homework.subject?.name || "General"}`,
           date: sub.submittedAt,
           badgeText: sub.status === "approved" ? "Approved" : "Submitted",
           badgeColor: "bg-blue-100 text-blue-700",
@@ -393,12 +428,12 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
 
     // Test events
     testSubmissions.forEach((sub) => {
-      if (sub.submittedAt && sub.testId) {
+      if (sub.submittedAt && sub.test) {
         timelineEvents.push({
-          id: `test-${sub._id}`,
+          id: `test-${sub.id}`,
           type: "test",
-          title: `Completed Test: ${sub.testId.title}`,
-          subtitle: `Score: ${sub.marks !== undefined ? sub.marks : "-"} Marks`,
+          title: `Completed Test: ${sub.test.title}`,
+          subtitle: `Score: ${sub.marks !== undefined && sub.marks !== null ? sub.marks : "-"} Marks`,
           date: sub.submittedAt,
           badgeText: "Test Graded",
           badgeColor: "bg-purple-100 text-purple-700",
@@ -408,12 +443,12 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
 
     // Exam events
     examMarks.forEach((em) => {
-      if (em.updatedAt && em.examId) {
+      if (em.updatedAt && em.exam) {
         timelineEvents.push({
-          id: `exam-${em._id}`,
+          id: `exam-${em.id}`,
           type: "exam",
-          title: `Exam Score: ${em.examId.name || "Exam"}`,
-          subtitle: `${em.subjectId?.name || em.subject}: ${em.isAbsent ? "Absent" : `${em.marksObtained} Marks`}`,
+          title: `Exam Score: ${em.exam.examName || em.exam.name || "Exam"}`,
+          subtitle: `${em.subject?.name || "General"}: ${em.isAbsent ? "Absent" : `${em.marksObtained} Marks`}`,
           date: em.updatedAt,
           badgeText: `Grade ${getGrade(em.marksObtained)}`,
           badgeColor: "bg-emerald-100 text-emerald-700",
@@ -423,12 +458,12 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
 
     // Project events
     projectSubmissions.forEach((sub) => {
-      if (sub.submittedAt && sub.projectId) {
+      if (sub.submittedAt && sub.project) {
         timelineEvents.push({
-          id: `proj-${sub._id}`,
+          id: `proj-${sub.id}`,
           type: "project",
-          title: `Project Submission: ${sub.projectId.title}`,
-          subtitle: `Subject: ${sub.projectId.subject || "General"}`,
+          title: `Project Submission: ${sub.project.title}`,
+          subtitle: `Subject: ${sub.project.subject?.name || "General"}`,
           date: sub.submittedAt,
           badgeText: sub.status,
           badgeColor: "bg-amber-100 text-amber-700",
@@ -438,11 +473,11 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
 
     // Quiz / Fun Activity events
     quizSubmissions.forEach((sub) => {
-      if (sub.submittedAt && sub.quizId) {
+      if (sub.submittedAt && sub.quiz) {
         timelineEvents.push({
-          id: `quiz-${sub._id}`,
+          id: `quiz-${sub.id}`,
           type: "fun_activity",
-          title: `Completed Activity: ${sub.quizId.title}`,
+          title: `Completed Activity: ${sub.quiz.title}`,
           subtitle: `Score: ${sub.score}/${sub.totalMarks} (${sub.percentage}%)`,
           date: sub.submittedAt,
           badgeText: `${sub.percentage}% Score`,
@@ -454,7 +489,7 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     // Attendance events (latest 5)
     attendanceRecords.slice(0, 5).forEach((att) => {
       timelineEvents.push({
-        id: `att-${att._id}`,
+        id: `att-${att.id}`,
         type: "attendance",
         title: `Attendance Marked: ${att.status.toUpperCase()}`,
         subtitle: `Session: ${att.session || "MORNING"} • Date: ${new Date(att.date).toLocaleDateString()}`,
@@ -469,7 +504,9 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
     const recentActivityTimeline = timelineEvents.slice(0, 12);
 
     // Fetch linked parent account if exists
-    const linkedParent = await User.findOne({ role: "parent", children: student._id });
+    const linkedParent = await prisma.user.findFirst({
+      where: { role: "parent", children: { some: { id: student.id } } },
+    });
     const rawParentName = linkedParent ? linkedParent.name : (student.contactDetails?.parentName || student.parentName);
     const rawParentPhone = linkedParent ? (linkedParent.mobileNumber || linkedParent.phone) : (student.contactDetails?.parentPhone || student.parentPhone);
     const rawEmergencyContact = student.contactDetails?.parentPhone || (linkedParent ? (linkedParent.mobileNumber || linkedParent.phone) : null) || student.phone;
@@ -487,7 +524,7 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
       success: true,
       data: {
         student: {
-          id: student._id,
+          id: student.id,
           name: student.name,
           email: student.email,
           profilePic: student.profilePic || "",
@@ -506,12 +543,12 @@ exports.getStudentDetailsForPrincipal = async (req, res) => {
         },
         class: studentClass
           ? {
-              id: studentClass._id,
+              id: studentClass.id,
               className: studentClass.className,
               standard: studentClass.standard,
               section: studentClass.section,
-              teacherName: studentClass.teacherId?.name || "Not assigned",
-              teacherEmail: studentClass.teacherId?.email || "",
+              teacherName: studentClass.teacher?.name || "Not assigned",
+              teacherEmail: studentClass.teacher?.email || "",
             }
           : null,
         metrics: {

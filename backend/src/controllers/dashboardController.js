@@ -1,59 +1,53 @@
-const Class = require("../models/Class");
-const User = require("../models/User");
-const Attendance = require("../models/Attendance");
-const ClassJoinRequest = require("../models/ClassJoinRequest");
-const LeaveRequest = require("../models/LeaveRequest");
-const Homework = require("../models/Homework");
+const { prisma } = require("../config/prisma");
 
 // @desc    Get Principal Dashboard Data
 // @route   GET /api/dashboard/principal
 // @access  Private (Principal)
 const getPrincipalDashboard = async (req, res) => {
   try {
-    const totalStudents = await User.countDocuments({ role: "student" });
-    const totalTeachers = await User.countDocuments({ role: "teacher" });
-    const totalClasses = await Class.countDocuments();
+    const totalStudents = await prisma.user.count({ where: { role: "student" } });
+    const totalTeachers = await prisma.user.count({ where: { role: "teacher" } });
+    const totalClasses = await prisma.class.count();
 
     const today = new Date();
-    today.setHours(0,0,0,0);
+    today.setHours(0, 0, 0, 0);
     const yyyy = today.getFullYear();
-    const mm = String(today.getMonth() + 1).padStart(2, '0');
-    const dd = String(today.getDate()).padStart(2, '0');
+    const mm = String(today.getMonth() + 1).padStart(2, "0");
+    const dd = String(today.getDate()).padStart(2, "0");
     const todayStr = `${yyyy}-${mm}-${dd}`;
 
     const targetSession = req.query.session || "MORNING";
-    const AttendanceSession = require("../models/AttendanceSession");
-    const sessionRecords = await AttendanceSession.find({ attendanceDate: todayStr, session: targetSession });
-    
-    let present = 0, absent = 0, leave = 0;
-    sessionRecords.forEach(record => {
-      record.records.forEach(r => {
+    const sessionRecords = await prisma.attendanceSession.findMany({
+      where: { attendanceDate: todayStr, session: targetSession },
+    });
+
+    let present = 0,
+      absent = 0,
+      leave = 0;
+    sessionRecords.forEach((record) => {
+      const recList = Array.isArray(record.records) ? record.records : [];
+      recList.forEach((r) => {
         if (r.status === "present") present++;
         else if (r.status === "absent") absent++;
         else if (r.status === "leave") leave++;
       });
     });
 
-    const pendingApprovals = await User.countDocuments({ role: "teacher", status: "pending" });
+    const pendingApprovals = await prisma.user.count({ where: { role: "teacher", status: "pending" } });
 
-    const TeacherAttendance = require("../models/TeacherAttendance");
-    const teacherAttendances = await TeacherAttendance.find({ date: today, status: "present" });
-    const presentTeachers = teacherAttendances.length;
+    const presentTeachers = await prisma.teacherAttendance.count({
+      where: { date: today, status: "present" },
+    });
 
-    // Calculate Overall School Attendance Percentage (Students)
     const eligibleStudentsForRate = Math.max(0, totalStudents - leave);
-    const overallStudentAttendancePercentage = eligibleStudentsForRate === 0 && present === 0 
-      ? 0 
-      : eligibleStudentsForRate === 0 && present > 0
-      ? 100
-      : Math.round((present / eligibleStudentsForRate) * 100);
+    const overallStudentAttendancePercentage =
+      eligibleStudentsForRate === 0 && present === 0
+        ? 0
+        : eligibleStudentsForRate === 0 && present > 0
+        ? 100
+        : Math.round((present / eligibleStudentsForRate) * 100);
 
-    // Recent activity could be queried from Notifications if we saved system notifications, or just mock it.
-    const recentActivity = [
-      { text: "System running smoothly", date: new Date() }
-    ];
-
-    // Data will be implemented when aggregations are ready
+    const recentActivity = [{ text: "System running smoothly", date: new Date() }];
     const monthlyAttendance = [];
     const homeworkCompletion = [];
 
@@ -69,8 +63,8 @@ const getPrincipalDashboard = async (req, res) => {
         pendingApprovals,
         recentActivity,
         monthlyAttendance,
-        homeworkCompletion
-      }
+        homeworkCompletion,
+      },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -82,57 +76,76 @@ const getPrincipalDashboard = async (req, res) => {
 // @access  Private (Teacher)
 const getTeacherDashboard = async (req, res) => {
   try {
-    const classes = await Class.find({ teacherId: req.user._id });
-    const classIds = classes.map(c => c._id);
-    
-    // Get unique valid students from the User collection to avoid counting deleted/dummy IDs
-    const studentIdsRaw = [];
-    classes.forEach(c => studentIdsRaw.push(...(c.students || [])));
-    const uniqueStudentIds = [...new Set(studentIdsRaw.map(id => id.toString()))];
-    
-    const totalStudents = await User.countDocuments({ 
-      _id: { $in: uniqueStudentIds }, 
-      role: 'student' 
+    const classes = await prisma.class.findMany({
+      where: { teacherId: req.user.id },
+      include: { students: { select: { id: true } } },
     });
+    const classIds = classes.map((c) => c.id);
+
+    const uniqueStudentIds = [...new Set(classes.flatMap((c) => c.students.map((s) => s.id)))];
+
+    const totalStudents = uniqueStudentIds.length
+      ? await prisma.user.count({
+          where: {
+            id: { in: uniqueStudentIds },
+            role: "student",
+          },
+        })
+      : 0;
 
     const today = new Date();
-    today.setHours(0,0,0,0);
+    today.setHours(0, 0, 0, 0);
 
-    const attStats = await Attendance.aggregate([
-      { $match: { classId: { $in: classIds }, date: today } },
-      { $group: { _id: "$status", count: { $sum: 1 } } }
-    ]);
-    
-    let present = 0, absent = 0, leave = 0;
-    attStats.forEach(stat => {
-      if (stat._id === "present") present = stat.count;
-      else if (stat._id === "absent") absent = stat.count;
-      else if (stat._id === "leave") leave = stat.count;
+    const attStats = classIds.length
+      ? await prisma.attendance.groupBy({
+          by: ["status"],
+          where: { classId: { in: classIds }, date: today },
+          _count: { id: true },
+        })
+      : [];
+
+    let present = 0,
+      absent = 0,
+      leave = 0;
+    attStats.forEach((stat) => {
+      if (stat.status === "present") present = stat._count.id;
+      else if (stat.status === "absent") absent = stat._count.id;
+      else if (stat.status === "leave") leave = stat._count.id;
     });
 
-    const pendingJoinRequests = await ClassJoinRequest.countDocuments({ classId: { $in: classIds }, status: "pending" });
-    const pendingLeaveRequests = await LeaveRequest.countDocuments({ classId: { $in: classIds }, status: "pending" });
+    const pendingJoinRequests = classIds.length
+      ? await prisma.classJoinRequest.count({ where: { classId: { in: classIds }, status: "pending" } })
+      : 0;
+    const pendingLeaveRequests = classIds.length
+      ? await prisma.leaveRequest.count({ where: { classId: { in: classIds }, status: "pending" } })
+      : 0;
 
     const endOfToday = new Date(today);
     endOfToday.setDate(endOfToday.getDate() + 1);
-    
-    const teacherHomeworks = await Homework.find({ teacherId: req.user._id });
+
+    const teacherHomeworks = await prisma.homework.findMany({ where: { teacherId: req.user.id } });
     const homeworkAssignedCount = teacherHomeworks.length;
-    
-    const hwIds = teacherHomeworks.map(h => h._id);
-    const HomeworkSubmission = require("../models/HomeworkSubmission");
-    const pendingSubmissionsCount = await HomeworkSubmission.countDocuments({ 
-      homeworkId: { $in: hwIds },
-      status: "pending_approval"
+
+    const hwIds = teacherHomeworks.map((h) => h.id);
+    const pendingSubmissionsCount = hwIds.length
+      ? await prisma.homeworkSubmission.count({
+          where: {
+            homeworkId: { in: hwIds },
+            status: "pending_approval",
+          },
+        })
+      : 0;
+
+    const homeworkDueToday = teacherHomeworks
+      .filter((h) => {
+        const hDate = new Date(h.dueDate);
+        return hDate >= today && hDate < endOfToday;
+      })
+      .map((h) => ({ _id: h.id, id: h.id, title: h.title, subjectId: h.subjectId }));
+
+    const myAttRecord = await prisma.teacherAttendance.findUnique({
+      where: { teacherId_date: { teacherId: req.user.id, date: today } },
     });
-
-    const homeworkDueToday = teacherHomeworks.filter(h => {
-      const hDate = new Date(h.dueDate);
-      return hDate >= today && hDate < endOfToday;
-    }).map(h => ({ _id: h._id, title: h.title, subjectId: h.subjectId }));
-
-    const TeacherAttendance = require("../models/TeacherAttendance");
-    const myAttRecord = await TeacherAttendance.findOne({ teacherId: req.user._id, date: today });
     const myAttendance = myAttRecord ? myAttRecord.status === "present" : false;
 
     res.json({
@@ -143,13 +156,13 @@ const getTeacherDashboard = async (req, res) => {
         todayAttendance: { present, absent, leave },
         pendingRequests: {
           join: pendingJoinRequests,
-          leave: pendingLeaveRequests
+          leave: pendingLeaveRequests,
         },
         homeworkDueToday,
         homeworkAssignedCount,
         pendingSubmissionsCount,
-        myAttendance
-      }
+        myAttendance,
+      },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -161,13 +174,16 @@ const getTeacherDashboard = async (req, res) => {
 // @access  Private (Student)
 const getStudentDashboard = async (req, res) => {
   try {
-    const studentClass = await Class.findOne({ students: req.user._id });
-    
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: req.user.id } } },
+      include: { subjects: true },
+    });
+
     const today = new Date();
-    today.setHours(0,0,0,0);
+    today.setHours(0, 0, 0, 0);
 
     let todayAttendanceStatus = "Not marked";
-    let hwStats = {
+    const hwStats = {
       total: 0,
       pending: 0,
       approvalPending: 0,
@@ -178,37 +194,46 @@ const getStudentDashboard = async (req, res) => {
     let streak = 0;
     let rank = "N/A";
 
-    let todaysHomework = [];
+    const todaysHomework = [];
     let upcomingDeadlines = [];
     let recentSubmissions = [];
     let subjectsOverview = [];
     let announcements = [];
 
     if (studentClass) {
-      const att = await Attendance.findOne({ studentId: req.user._id, classId: studentClass._id, date: today });
+      const att = await prisma.attendance.findFirst({
+        where: { studentId: req.user.id, classId: studentClass.id, date: today },
+      });
       if (att) todayAttendanceStatus = att.status;
 
-      const HomeworkSubmission = require("../models/HomeworkSubmission");
-      const Subject = require("../models/Subject");
-      const Notification = require("../models/Notification");
-      
-      const publishedHomeworks = await Homework.find({ classId: studentClass._id, status: "published" }).populate("subjectId", "name code");
-      const hwIds = publishedHomeworks.map(h => h._id);
+      const publishedHomeworks = await prisma.homework.findMany({
+        where: { classId: studentClass.id, status: "published" },
+        include: { subject: { select: { id: true, name: true, code: true } } },
+      });
+      const hwIds = publishedHomeworks.map((h) => h.id);
 
-      const submissions = await HomeworkSubmission.find({ studentId: req.user._id, homeworkId: { $in: hwIds } }).populate({
-        path: "homeworkId",
-        populate: { path: "subjectId", select: "name code" }
-      }).sort({ submittedAt: -1 }).limit(5);
-      
+      const submissions = hwIds.length
+        ? await prisma.homeworkSubmission.findMany({
+            where: { studentId: req.user.id, homeworkId: { in: hwIds } },
+            include: {
+              homework: {
+                include: { subject: { select: { id: true, name: true, code: true } } },
+              },
+            },
+            orderBy: { submittedAt: "desc" },
+            take: 5,
+          })
+        : [];
+
       hwStats.total = publishedHomeworks.length;
 
       const endOfToday = new Date(today);
       endOfToday.setDate(endOfToday.getDate() + 1);
 
-      publishedHomeworks.forEach(hw => {
-        const sub = submissions.find(s => s.homeworkId?._id?.toString() === hw._id.toString());
+      publishedHomeworks.forEach((hw) => {
+        const sub = submissions.find((s) => s.homework?.id === hw.id);
         if (!sub) {
-          hwStats.pending++; // Assigned but not requested
+          hwStats.pending++;
         } else if (sub.status === "pending_approval") {
           hwStats.approvalPending++;
         } else if (sub.status === "approved") {
@@ -216,101 +241,99 @@ const getStudentDashboard = async (req, res) => {
         } else if (sub.status === "revision_required") {
           hwStats.revisionRequired++;
         }
-        
-        // Populate Today's Homework
+
         const dueDate = new Date(hw.dueDate);
         if (dueDate >= today && dueDate < endOfToday) {
           todaysHomework.push({
-            _id: hw._id,
-            title: hw.subjectId?.name || "Subject",
+            _id: hw.id,
+            id: hw.id,
+            title: hw.subject?.name || "Subject",
             desc: hw.title,
-            due: "Due Today"
+            due: "Due Today",
           });
-        }
-        // Populate Upcoming Deadlines
-        else if (dueDate >= endOfToday) {
+        } else if (dueDate >= endOfToday) {
           upcomingDeadlines.push({
-            _id: hw._id,
-            title: hw.subjectId?.name || "Subject",
+            _id: hw.id,
+            id: hw.id,
+            title: hw.subject?.name || "Subject",
             desc: hw.title,
-            dueDate: hw.dueDate
+            dueDate: hw.dueDate,
           });
         }
       });
-      
-      // Sort upcoming deadlines
+
       upcomingDeadlines.sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate));
-      upcomingDeadlines = upcomingDeadlines.slice(0, 5); // Take top 5
+      upcomingDeadlines = upcomingDeadlines.slice(0, 5);
 
-      // Optimize: Aggregation for total present and absent
-      const attStats = await Attendance.aggregate([
-        { $match: { studentId: req.user._id, classId: studentClass._id } },
-        {
-          $group: {
-            _id: "$status",
-            count: { $sum: 1 }
-          }
-        }
-      ]);
+      const attStats = await prisma.attendance.groupBy({
+        by: ["status"],
+        where: { studentId: req.user.id, classId: studentClass.id },
+        _count: { id: true },
+      });
 
-      let p = 0, a = 0;
-      attStats.forEach(stat => {
-        if (stat._id === "present") p = stat.count;
-        if (stat._id === "absent") a = stat.count;
+      let p = 0,
+        a = 0;
+      attStats.forEach((stat) => {
+        if (stat.status === "present") p = stat._count.id;
+        if (stat.status === "absent") a = stat._count.id;
       });
       const calcTotal = p + a;
       attendancePercentage = calcTotal > 0 ? Math.round((p / calcTotal) * 100) : 0;
 
-      // Optimize: Calculate streak without fetching all history
-      const lastAbsent = await Attendance.findOne({ 
-        studentId: req.user._id, 
-        classId: studentClass._id, 
-        status: "absent" 
-      }).sort({ date: -1 }).select("date");
+      const lastAbsent = await prisma.attendance.findFirst({
+        where: {
+          studentId: req.user.id,
+          classId: studentClass.id,
+          status: "absent",
+        },
+        orderBy: { date: "desc" },
+        select: { date: true },
+      });
 
-      const streakQuery = { 
-        studentId: req.user._id, 
-        classId: studentClass._id, 
-        status: "present" 
+      const streakWhere = {
+        studentId: req.user.id,
+        classId: studentClass.id,
+        status: "present",
       };
       if (lastAbsent) {
-        streakQuery.date = { $gt: lastAbsent.date };
+        streakWhere.date = { gt: lastAbsent.date };
       }
-      streak = await Attendance.countDocuments(streakQuery);
+      streak = await prisma.attendance.count({ where: streakWhere });
 
-      // Compute rank based on attendance percentage as a proxy for now
       rank = "Top 50%";
       if (attendancePercentage >= 95) rank = "Top 5%";
       else if (attendancePercentage >= 90) rank = "Top 10%";
       else if (attendancePercentage >= 80) rank = "Top 25%";
-      
-      // Recent Submissions
-      recentSubmissions = submissions.map(sub => ({
-        _id: sub._id,
-        title: sub.homeworkId ? `${sub.homeworkId.subjectId?.name} - ${sub.homeworkId.title}` : "Unknown Assignment",
+
+      recentSubmissions = submissions.map((sub) => ({
+        _id: sub.id,
+        id: sub.id,
+        title: sub.homework ? `${sub.homework.subject?.name} - ${sub.homework.title}` : "Unknown Assignment",
         date: sub.submittedAt || sub.createdAt,
-        status: sub.status === "approved" ? "Graded" : (sub.status === "revision_required" ? "Revision" : "Pending"),
-        score: sub.status === "approved" && sub.marks != null ? `${sub.marks}/${sub.maxMarks || 10}` : "-"
+        status: sub.status === "approved" ? "Graded" : sub.status === "revision_required" ? "Revision" : "Pending",
+        score: sub.status === "approved" && sub.marks != null ? `${sub.marks}/${sub.maxMarks || 10}` : "-",
       }));
-      
-      // Subjects Overview
-      const subjects = await Subject.find({ _id: { $in: studentClass.subjects || [] } });
-      subjectsOverview = subjects.map(sub => ({
-        _id: sub._id,
+
+      subjectsOverview = (studentClass.subjects || []).map((sub) => ({
+        _id: sub.id,
+        id: sub.id,
         name: sub.name,
-        topics: 0, // Mock for now
-        progress: 0 // Mock for now
+        topics: 0,
+        progress: 0,
       }));
-      
-      // Announcements
-      announcements = await Notification.find({ recipientId: req.user._id }).sort({ createdAt: -1 }).limit(5);
+
+      announcements = await prisma.notification.findMany({
+        where: { recipientId: req.user.id },
+        orderBy: { createdAt: "desc" },
+        take: 5,
+      });
     }
 
     res.json({
       success: true,
       data: {
         className: studentClass ? studentClass.className : "No Class Assigned",
-        isClassLeader: studentClass && studentClass.classLeader && studentClass.classLeader.toString() === req.user._id.toString() ? true : false,
+        isClassLeader: Boolean(studentClass && studentClass.classLeader && studentClass.classLeader === req.user.id),
         todayAttendance: todayAttendanceStatus,
         hwStats,
         attendancePercentage,
@@ -320,8 +343,8 @@ const getStudentDashboard = async (req, res) => {
         upcomingDeadlines,
         recentSubmissions,
         subjectsOverview,
-        announcements
-      }
+        announcements,
+      },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -333,146 +356,174 @@ const getStudentDashboard = async (req, res) => {
 // @access  Private (Parent)
 const getParentDashboard = async (req, res) => {
   try {
-    const parent = await User.findById(req.user._id).populate("children");
-    
+    const parent = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      include: { children: true },
+    });
+
     if (!parent || !parent.children) {
       return res.json({ success: true, data: { children: [] } });
     }
 
-    const childrenData = await Promise.all(parent.children.map(async (child) => {
-      const childClass = await Class.findOne({ students: child._id });
-      
-      let attendance = [];
-      let homework = [];
-      let tests = [];
-      let projects = [];
-      let todos = [];
-
-      if (childClass) {
-        attendance = await Attendance.find({ studentId: child._id, classId: childClass._id }).sort({ date: -1 });
-        
-        const rawHomework = await Homework.find({ classId: childClass._id, status: 'published' }).populate('subjectId', 'name').sort({ dueDate: 1 });
-        const HomeworkSubmission = require("../models/HomeworkSubmission");
-        const hwSubs = await HomeworkSubmission.find({ studentId: child._id });
-        homework = rawHomework.map(hw => {
-          const sub = hwSubs.find(s => s.homeworkId.toString() === hw._id.toString());
-          let subStatus = "Pending";
-          if (sub) {
-            if (sub.status === "approved") subStatus = "Completed";
-            else if (sub.status === "pending_approval") subStatus = "Submitted";
-            else if (sub.status === "revision_required") subStatus = "Revision Needed";
-          }
-          return { ...hw.toObject(), studentStatus: subStatus };
-        });
-        
-        const Test = require("../models/Test");
-        const TestSubmission = require("../models/TestSubmission");
-        const rawTests = await Test.find({ classId: childClass._id, status: 'published' }).populate('subjectId', 'name').sort({ testDate: 1 });
-        const testSubs = await TestSubmission.find({ studentId: child._id });
-        tests = rawTests.map(test => {
-          const sub = testSubs.find(s => s.testId.toString() === test._id.toString());
-          let subStatus = "Pending";
-          if (sub) {
-            if (sub.status === "graded") subStatus = "Completed";
-            else if (sub.status === "submitted") subStatus = "Submitted";
-          }
-          return { ...test.toObject(), studentStatus: subStatus };
+    const childrenData = await Promise.all(
+      parent.children.map(async (child) => {
+        const childClass = await prisma.class.findFirst({
+          where: { students: { some: { id: child.id } } },
         });
 
-        const Project = require("../models/Project");
-        const ProjectSubmission = require("../models/ProjectSubmission"); // Assuming this exists or similar
-        const rawProjects = await Project.find({ classId: childClass._id, status: 'published' }).populate('subjectId', 'name').sort({ dueDate: 1 });
-        const projSubs = await ProjectSubmission.find({ studentId: child._id }).catch(() => []); // Graceful fallback
-        projects = rawProjects.map(proj => {
-          const sub = projSubs.find(s => s.projectId && s.projectId.toString() === proj._id.toString());
-          let subStatus = "Pending";
-          if (sub) {
-            if (sub.status === "approved") subStatus = "Completed";
-            else if (sub.status === "pending_approval" || sub.status === "submitted") subStatus = "Submitted";
-          }
-          return { ...proj.toObject(), studentStatus: subStatus };
-        });
+        let attendance = [];
+        let homework = [];
+        let tests = [];
+        let projects = [];
+        let todos = [];
+        let funActivities = [];
 
-        const Todo = require("../models/Todo");
-        const rawTodos = await Todo.find({
-          $or: [
-            { classId: childClass._id },
-            { "assignments.assignee": child._id }
-          ]
-        }).sort({ dueDate: 1 });
-        
-        todos = rawTodos.map(todo => {
-          const tObj = todo.toObject();
-          let subStatus = "Pending";
-          // Check if specific assignment exists for this child
-          const myAssignment = tObj.assignments?.find(a => a.assignee.toString() === child._id.toString());
-          if (myAssignment) {
-            subStatus = myAssignment.status;
-          } else if (tObj.status) {
-             // Fallback to general status if no specific assignment array
-             subStatus = tObj.status;
-          }
-          return { ...tObj, studentStatus: subStatus };
-        });
+        if (childClass) {
+          attendance = await prisma.attendance.findMany({
+            where: { studentId: child.id, classId: childClass.id },
+            orderBy: { date: "desc" },
+          });
 
-        // Fetch Fun Activities / Quizzes for child
-        var funActivities = [];
-        const Standard = require("../models/Standard");
-        const Section = require("../models/Section");
-        const Quiz = require("../models/Quiz");
-        const QuizSubmission = require("../models/QuizSubmission");
-
-        const standardDoc = await Standard.findOne({ name: childClass.standard });
-        const sectionDoc = standardDoc ? await Section.findOne({ name: childClass.section, standardId: standardDoc._id }) : null;
-
-        if (standardDoc && sectionDoc) {
-          const rawQuizzes = await Quiz.find({ standardId: standardDoc._id, sectionId: sectionDoc._id })
-            .populate("createdBy", "name")
-            .sort({ createdAt: -1 });
-
-          const qSubs = await QuizSubmission.find({ studentId: child._id });
-
-          funActivities = rawQuizzes.map(quiz => {
-            const sub = qSubs.find(s => s.quizId.toString() === quiz._id.toString());
+          const rawHomework = await prisma.homework.findMany({
+            where: { classId: childClass.id, status: "published" },
+            include: { subject: { select: { id: true, name: true } } },
+            orderBy: { dueDate: "asc" },
+          });
+          const hwSubs = await prisma.homeworkSubmission.findMany({ where: { studentId: child.id } });
+          homework = rawHomework.map((hw) => {
+            const sub = hwSubs.find((s) => s.homeworkId === hw.id);
             let subStatus = "Pending";
-            const now = new Date();
             if (sub) {
-              subStatus = "Completed";
-            } else if (now > quiz.endDate) {
-              subStatus = "Closed";
+              if (sub.status === "approved") subStatus = "Completed";
+              else if (sub.status === "pending_approval") subStatus = "Submitted";
+              else if (sub.status === "revision_required") subStatus = "Revision Needed";
             }
             return {
-              ...quiz.toObject(),
+              ...hw,
+              subjectId: hw.subject ? { ...hw.subject, _id: hw.subject.id } : hw.subjectId,
               studentStatus: subStatus,
-              submission: sub ? {
-                score: sub.score,
-                totalMarks: sub.totalMarks,
-                percentage: sub.percentage,
-                submittedAt: sub.submittedAt
-              } : null
             };
           });
-        }
-      }
 
-      return {
-        _id: child._id,
-        name: child.name,
-        className: childClass ? childClass.className : "No Class Assigned",
-        attendance,
-        homework,
-        tests,
-        projects,
-        todos,
-        funActivities: funActivities || []
-      };
-    }));
+          const rawTests = await prisma.test.findMany({
+            where: { classId: childClass.id, status: "published" },
+            include: { subject: { select: { id: true, name: true } } },
+            orderBy: { testDate: "asc" },
+          });
+          const testSubs = await prisma.testSubmission.findMany({ where: { studentId: child.id } });
+          tests = rawTests.map((test) => {
+            const sub = testSubs.find((s) => s.testId === test.id);
+            let subStatus = "Pending";
+            if (sub) {
+              if (sub.status === "graded") subStatus = "Completed";
+              else if (sub.status === "submitted") subStatus = "Submitted";
+            }
+            return {
+              ...test,
+              subjectId: test.subject ? { ...test.subject, _id: test.subject.id } : test.subjectId,
+              studentStatus: subStatus,
+            };
+          });
+
+          const rawProjects = await prisma.project.findMany({
+            where: { classId: childClass.id, status: "published" },
+            include: { subject: { select: { id: true, name: true } } },
+            orderBy: { dueDate: "asc" },
+          });
+          const projSubs = await prisma.projectSubmission.findMany({ where: { studentId: child.id } }).catch(() => []);
+          projects = rawProjects.map((proj) => {
+            const sub = projSubs.find((s) => s.projectId === proj.id);
+            let subStatus = "Pending";
+            if (sub) {
+              if (sub.status === "approved") subStatus = "Completed";
+              else if (sub.status === "pending_approval" || sub.status === "submitted") subStatus = "Submitted";
+            }
+            return {
+              ...proj,
+              subjectId: proj.subject ? { ...proj.subject, _id: proj.subject.id } : proj.subjectId,
+              studentStatus: subStatus,
+            };
+          });
+
+          const allTodos = await prisma.todo.findMany({ orderBy: { dueDate: "asc" } });
+          const rawTodos = allTodos.filter(
+            (t) =>
+              t.classId === childClass.id ||
+              (Array.isArray(t.assignments) && t.assignments.some((a) => a.assignee === child.id))
+          );
+
+          todos = rawTodos.map((todo) => {
+            let subStatus = "Pending";
+            const assignments = Array.isArray(todo.assignments) ? todo.assignments : [];
+            const myAssignment = assignments.find((a) => a.assignee === child.id);
+            if (myAssignment) {
+              subStatus = myAssignment.status;
+            } else if (todo.status) {
+              subStatus = todo.status;
+            }
+            return { ...todo, studentStatus: subStatus };
+          });
+
+          const standardDoc = await prisma.standard.findUnique({ where: { name: childClass.standard } });
+          const sectionDoc = standardDoc
+            ? await prisma.section.findFirst({ where: { name: childClass.section, standardId: standardDoc.id } })
+            : null;
+
+          if (standardDoc && sectionDoc) {
+            const rawQuizzes = await prisma.quiz.findMany({
+              where: { standardId: standardDoc.id, sectionId: sectionDoc.id },
+              include: { creator: { select: { id: true, name: true } } },
+              orderBy: { createdAt: "desc" },
+            });
+
+            const qSubs = await prisma.quizSubmission.findMany({ where: { studentId: child.id } });
+
+            funActivities = rawQuizzes.map((quiz) => {
+              const sub = qSubs.find((s) => s.quizId === quiz.id);
+              let subStatus = "Pending";
+              const now = new Date();
+              if (sub) {
+                subStatus = "Completed";
+              } else if (now > quiz.endDate) {
+                subStatus = "Closed";
+              }
+              return {
+                ...quiz,
+                createdBy: quiz.creator ? { ...quiz.creator, _id: quiz.creator.id } : quiz.createdBy,
+                studentStatus: subStatus,
+                submission: sub
+                  ? {
+                      score: sub.score,
+                      totalMarks: sub.totalMarks,
+                      percentage: sub.percentage,
+                      submittedAt: sub.submittedAt,
+                    }
+                  : null,
+              };
+            });
+          }
+        }
+
+        return {
+          _id: child.id,
+          id: child.id,
+          name: child.name,
+          className: childClass ? childClass.className : "No Class Assigned",
+          attendance,
+          homework,
+          tests,
+          projects,
+          todos,
+          funActivities: funActivities || [],
+        };
+      })
+    );
 
     res.json({
       success: true,
       data: {
-        children: childrenData
-      }
+        children: childrenData,
+      },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -484,13 +535,9 @@ const getParentDashboard = async (req, res) => {
 // @access  Private (Student)
 const getStudentAnalytics = async (req, res) => {
   try {
-    const TestSubmission = require("../models/TestSubmission");
-    const HomeworkSubmission = require("../models/HomeworkSubmission");
-    const ExamMark = require("../models/ExamMark");
-    const Subject = require("../models/Subject");
-    const Class = require("../models/Class");
-    
-    const studentClass = await Class.findOne({ students: req.user._id });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: req.user.id } } },
+    });
     if (!studentClass) {
       return res.json({
         success: true,
@@ -502,81 +549,94 @@ const getStudentAnalytics = async (req, res) => {
           performanceOverTime: [],
           subjectAverages: [],
           skillDistribution: [],
-          totalGraded: 0
-        }
+          totalGraded: 0,
+        },
       });
     }
 
-    const studentId = req.user._id;
+    const studentId = req.user.id;
 
     // 1. Fetch Exam Marks
-    const examMarks = await ExamMark.find({
-      studentId,
-      marksObtained: { $ne: null }
-    }).populate("subjectId", "name").populate("examId");
+    const examMarks = await prisma.examMark.findMany({
+      where: {
+        studentId,
+        marksObtained: { not: null },
+      },
+      include: {
+        subject: { select: { id: true, name: true } },
+        exam: true,
+      },
+    });
 
     // 2. Fetch Test Submissions
-    const testSubmissions = await TestSubmission.find({
-      studentId,
-      status: "graded",
-      marks: { $ne: null }
-    }).populate({
-      path: "testId",
-      populate: { path: "subjectId", select: "name" }
+    const testSubmissions = await prisma.testSubmission.findMany({
+      where: {
+        studentId,
+        status: "graded",
+        marks: { not: null },
+      },
+      include: {
+        test: {
+          include: { subject: { select: { id: true, name: true } } },
+        },
+      },
     });
 
     // 3. Fetch Homework Submissions
-    const homeworkSubmissions = await HomeworkSubmission.find({
-      studentId,
-      status: "approved",
-      marks: { $ne: null }
-    }).populate({
-      path: "homeworkId",
-      populate: { path: "subjectId", select: "name" }
+    const homeworkSubmissions = await prisma.homeworkSubmission.findMany({
+      where: {
+        studentId,
+        status: "approved",
+        marks: { not: null },
+      },
+      include: {
+        homework: {
+          include: { subject: { select: { id: true, name: true } } },
+        },
+      },
     });
 
-    // Aggregate all graded items
     const allGradedItems = [];
 
     // Process ExamMarks
-    examMarks.forEach(em => {
-      if (!em.subjectId?.name) return;
-      const exam = em.examId;
+    examMarks.forEach((em) => {
+      if (!em.subject?.name) return;
+      const exam = em.exam;
       let maxMarks = 100;
       if (exam && exam.schedule && Array.isArray(exam.schedule)) {
-        const sched = exam.schedule.find(s => s.subjectId?.toString() === em.subjectId._id?.toString());
+        const sched = exam.schedule.find((s) => s.subjectId === em.subject?.id);
         if (sched && sched.maxMarks) maxMarks = sched.maxMarks;
       }
       const scorePct = Math.min(100, Math.max(0, (Number(em.marksObtained) / maxMarks) * 100));
       const date = em.updatedAt || em.createdAt || new Date();
       allGradedItems.push({
-        subject: em.subjectId.name,
+        subject: em.subject.name,
         obtained: Number(em.marksObtained),
         max: maxMarks,
         pct: scorePct,
-        date: new Date(date)
+        date: new Date(date),
       });
     });
 
     // Process TestSubmissions
-    testSubmissions.forEach(ts => {
-      const subjectName = ts.testId?.subjectId?.name;
+    testSubmissions.forEach((ts) => {
+      const subjectName = ts.test?.subject?.name;
       if (!subjectName) return;
-      const maxMarks = Number(ts.testId?.maxMarks || 100);
+      const maxMarks = Number(ts.test?.maxMarks || 100);
       const scorePct = Math.min(100, Math.max(0, (Number(ts.marks) / maxMarks) * 100));
-      const date = ts.gradedAt || ts.updatedAt || ts.createdAt || new Date();
+      const date = ts.reviewedAt || ts.updatedAt || ts.createdAt || new Date();
       allGradedItems.push({
         subject: subjectName,
         obtained: Number(ts.marks),
         max: maxMarks,
         pct: scorePct,
-        date: new Date(date)
+        date: new Date(date),
       });
     });
 
     // Process HomeworkSubmissions
-    homeworkSubmissions.forEach(hs => {
-      const subjectName = hs.homeworkId?.subjectId?.name;
+    homeworkSubmissions.forEach((hs) => {
+      const subjectName = hs.homework?.subject?.name;
       if (!subjectName) return;
       const maxMarks = Number(hs.maxMarks || 10);
       const scorePct = Math.min(100, Math.max(0, (Number(hs.marks) / maxMarks) * 100));
@@ -586,7 +646,7 @@ const getStudentAnalytics = async (req, res) => {
         obtained: Number(hs.marks),
         max: maxMarks,
         pct: scorePct,
-        date: new Date(date)
+        date: new Date(date),
       });
     });
 
@@ -601,8 +661,8 @@ const getStudentAnalytics = async (req, res) => {
           performanceOverTime: [],
           subjectAverages: [],
           skillDistribution: [],
-          totalGraded: 0
-        }
+          totalGraded: 0,
+        },
       });
     }
 
@@ -611,7 +671,7 @@ const getStudentAnalytics = async (req, res) => {
     let totalObtainedSum = 0;
     let totalMaxSum = 0;
 
-    allGradedItems.forEach(item => {
+    allGradedItems.forEach((item) => {
       if (!subjectMap[item.subject]) {
         subjectMap[item.subject] = { sumPct: 0, count: 0, sumObtained: 0, sumMax: 0 };
       }
@@ -624,24 +684,23 @@ const getStudentAnalytics = async (req, res) => {
       totalMaxSum += item.max;
     });
 
-    const subjectAverages = Object.keys(subjectMap).map(sub => {
+    const subjectAverages = Object.keys(subjectMap).map((sub) => {
       const avgGrade = Math.round(subjectMap[sub].sumPct / subjectMap[sub].count);
       return {
         subject: sub,
         grade: avgGrade,
-        max: 100
+        max: 100,
       };
     });
 
-    // Overall Average
-    const overallAverage = totalMaxSum > 0 
-      ? Math.round((totalObtainedSum / totalMaxSum) * 100)
-      : Math.round(subjectAverages.reduce((acc, s) => acc + s.grade, 0) / subjectAverages.length);
+    const overallAverage =
+      totalMaxSum > 0
+        ? Math.round((totalObtainedSum / totalMaxSum) * 100)
+        : Math.round(subjectAverages.reduce((acc, s) => acc + s.grade, 0) / subjectAverages.length);
 
-    // Best Subject
     let bestSubName = "N/A";
     let bestSubGrade = -1;
-    subjectAverages.forEach(s => {
+    subjectAverages.forEach((s) => {
       if (s.grade > bestSubGrade) {
         bestSubGrade = s.grade;
         bestSubName = s.subject;
@@ -651,9 +710,9 @@ const getStudentAnalytics = async (req, res) => {
     // 5. Performance Over Time (Grouped by Month)
     allGradedItems.sort((a, b) => a.date - b.date);
     const monthMap = {};
-    const monthFormatter = new Intl.DateTimeFormat('en-US', { month: 'short' });
+    const monthFormatter = new Intl.DateTimeFormat("en-US", { month: "short" });
 
-    allGradedItems.forEach(item => {
+    allGradedItems.forEach((item) => {
       const monthName = monthFormatter.format(item.date);
       if (!monthMap[monthName]) {
         monthMap[monthName] = { sumPct: 0, count: 0 };
@@ -662,12 +721,12 @@ const getStudentAnalytics = async (req, res) => {
       monthMap[monthName].count += 1;
     });
 
-    const performanceOverTime = Object.keys(monthMap).map(month => ({
+    const performanceOverTime = Object.keys(monthMap).map((month) => ({
       month,
-      score: Math.round(monthMap[month].sumPct / monthMap[month].count)
+      score: Math.round(monthMap[month].sumPct / monthMap[month].count),
     }));
 
-    // 6. Trend calculation (Current month vs Previous month)
+    // 6. Trend calculation
     let trend = 0;
     if (performanceOverTime.length >= 2) {
       const latest = performanceOverTime[performanceOverTime.length - 1].score;
@@ -676,10 +735,10 @@ const getStudentAnalytics = async (req, res) => {
     }
 
     // 7. Skill / Subject Distribution for Radar Chart
-    const skillDistribution = subjectAverages.map(s => ({
+    const skillDistribution = subjectAverages.map((s) => ({
       subject: s.subject,
       A: s.grade,
-      fullMark: 100
+      fullMark: 100,
     }));
 
     res.json({
@@ -692,8 +751,8 @@ const getStudentAnalytics = async (req, res) => {
         performanceOverTime,
         subjectAverages,
         skillDistribution,
-        totalGraded: allGradedItems.length
-      }
+        totalGraded: allGradedItems.length,
+      },
     });
   } catch (error) {
     console.error("Error in getStudentAnalytics:", error);

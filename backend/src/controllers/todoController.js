@@ -1,6 +1,4 @@
-const Todo = require("../models/Todo");
-const Class = require("../models/Class");
-const User = require("../models/User");
+const { prisma } = require("../config/prisma");
 const { getIo } = require("../utils/socket");
 
 // @desc    Create a new Todo / Assignment
@@ -25,13 +23,13 @@ const createTodo = async (req, res) => {
       title,
       description,
       taskType,
-      createdBy: req.user._id,
-      priority,
-      assignedAt,
-      dueDate,
-      attachment,
-      classId,
-      subjectId,
+      createdBy: req.user.id,
+      priority: priority || "Medium",
+      assignedAt: assignedAt ? new Date(assignedAt) : new Date(),
+      dueDate: dueDate ? new Date(dueDate) : null,
+      attachment: attachment || null,
+      classId: classId || null,
+      subjectId: subjectId || null,
       assignments: []
     };
 
@@ -41,7 +39,7 @@ const createTodo = async (req, res) => {
         return res.status(403).json({ success: false, message: "Only principals can assign to teachers" });
       }
       if (assignees && assignees.length > 0) {
-        todoData.assignments = assignees.map(id => ({ assignee: id }));
+        todoData.assignments = assignees.map(id => ({ assignee: id, status: "Pending" }));
       }
     } else if (taskType === "TEACHER_TO_STUDENT") {
       if (req.user.role !== "teacher") {
@@ -52,41 +50,42 @@ const createTodo = async (req, res) => {
       }
 
       // Verify the teacher has access to this class
-      const cls = await Class.findById(classId);
+      const cls = await prisma.class.findUnique({
+        where: { id: classId },
+        include: { students: { select: { id: true } } }
+      });
       if (!cls) {
         return res.status(404).json({ success: false, message: "Class not found" });
       }
-      
+
       let targetStudents = assignees || [];
-      if (targetStudents.length === 0) {
+      if (targetStudents.length === 0 && cls.students) {
         // Assign to all students in the class
-        if (cls.students) {
-          targetStudents = cls.students;
-        }
+        targetStudents = cls.students.map(s => s.id);
       }
-      
-      todoData.assignments = targetStudents.map(id => ({ assignee: id }));
+
+      todoData.assignments = targetStudents.map(id => ({ assignee: id, status: "Pending" }));
     } else if (taskType === "STUDENT_PERSONAL") {
       if (req.user.role !== "student") {
         return res.status(403).json({ success: false, message: "Only students can create personal todos" });
       }
       // Add a self-assignment so status tracking is unified
-      todoData.assignments = [{ assignee: req.user._id }];
+      todoData.assignments = [{ assignee: req.user.id, status: "Pending" }];
     } else {
       return res.status(400).json({ success: false, message: "Invalid taskType" });
     }
 
-    const todo = await Todo.create(todoData);
+    const todo = await prisma.todo.create({ data: todoData });
 
     try {
       const io = getIo();
       if (todoData.assignments.length > 0) {
         todoData.assignments.forEach(a => {
-          io.to(`user:${a.assignee}`).emit('new_todo', { message: `New task assigned: ${title}`, todo });
+          io.to(`user:${a.assignee}`).emit("new_todo", { message: `New task assigned: ${title}`, todo });
         });
       }
     } catch (e) {
-      console.log('Socket error', e);
+      console.log("Socket error", e);
     }
 
     res.status(201).json({ success: true, data: todo });
@@ -100,25 +99,33 @@ const createTodo = async (req, res) => {
 // @access  Private
 const getMyTodos = async (req, res) => {
   try {
-    const userId = req.user._id;
+    const userId = req.user.id;
 
-    // Find todos where this user is an assignee
-    const todos = await Todo.find({
-      "assignments.assignee": userId
-    })
-    .populate("createdBy", "name role")
-    .populate("classId", "className section")
-    .populate("subjectId", "name")
-    .sort({ dueDate: 1, createdAt: -1 });
-
-    // Format the response so the user gets their specific assignment details at the top level
-    const formattedTodos = todos.map(todo => {
-      const obj = todo.toObject();
-      const myAssignment = obj.assignments.find(a => String(a.assignee) === String(userId));
-      obj.myAssignment = myAssignment; // Attach the specific assignment object
-      delete obj.assignments; // Hide other students' assignments for privacy
-      return obj;
+    const allTodos = await prisma.todo.findMany({
+      include: {
+        creator: { select: { id: true, name: true, role: true } },
+        class: { select: { id: true, className: true, section: true } },
+        subject: { select: { id: true, name: true } }
+      },
+      orderBy: [{ dueDate: "asc" }, { createdAt: "desc" }]
     });
+
+    // Find todos where this user is an assignee and hide other students' assignments for privacy
+    const formattedTodos = [];
+    for (const todo of allTodos) {
+      const assignments = Array.isArray(todo.assignments) ? todo.assignments : [];
+      const myAssignment = assignments.find(a => String(a.assignee) === String(userId));
+      if (!myAssignment) continue;
+
+      const { assignments: _hidden, creator, class: cls, subject, ...rest } = todo;
+      formattedTodos.push({
+        ...rest,
+        createdBy: creator,
+        classId: cls,
+        subjectId: subject,
+        myAssignment
+      });
+    }
 
     res.json({ success: true, data: formattedTodos });
   } catch (error) {
@@ -131,13 +138,51 @@ const getMyTodos = async (req, res) => {
 // @access  Private
 const getCreatedTodos = async (req, res) => {
   try {
-    const todos = await Todo.find({ createdBy: req.user._id })
-      .populate("assignments.assignee", "name email")
-      .populate("classId", "className section")
-      .populate("subjectId", "name")
-      .sort({ createdAt: -1 });
+    const todos = await prisma.todo.findMany({
+      where: { createdBy: req.user.id },
+      include: {
+        class: { select: { id: true, className: true, section: true } },
+        subject: { select: { id: true, name: true } }
+      },
+      orderBy: { createdAt: "desc" }
+    });
 
-    res.json({ success: true, data: todos });
+    // Collect all assignee IDs to populate name & email
+    const assigneeIds = new Set();
+    todos.forEach(t => {
+      if (Array.isArray(t.assignments)) {
+        t.assignments.forEach(a => {
+          if (a.assignee) assigneeIds.add(String(a.assignee));
+        });
+      }
+    });
+
+    const userMap = {};
+    if (assigneeIds.size > 0) {
+      const users = await prisma.user.findMany({
+        where: { id: { in: Array.from(assigneeIds) } },
+        select: { id: true, name: true, email: true }
+      });
+      users.forEach(u => { userMap[u.id] = u; });
+    }
+
+    const formatted = todos.map(t => {
+      const { class: cls, subject, ...rest } = t;
+      const populatedAssignments = Array.isArray(t.assignments)
+        ? t.assignments.map(a => ({
+            ...a,
+            assignee: userMap[String(a.assignee)] || a.assignee
+          }))
+        : [];
+      return {
+        ...rest,
+        classId: cls,
+        subjectId: subject,
+        assignments: populatedAssignments
+      };
+    });
+
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -149,43 +194,46 @@ const getCreatedTodos = async (req, res) => {
 const updateTodoStatus = async (req, res) => {
   try {
     const { status, completionRemarks, submissionAttachment } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.id;
 
-    const todo = await Todo.findById(req.params.id);
+    const todo = await prisma.todo.findUnique({ where: { id: req.params.id } });
     if (!todo) {
       return res.status(404).json({ success: false, message: "Todo not found" });
     }
 
-    const assignmentIndex = todo.assignments.findIndex(a => String(a.assignee) === String(userId));
+    const assignments = Array.isArray(todo.assignments) ? [...todo.assignments] : [];
+    const assignmentIndex = assignments.findIndex(a => String(a.assignee) === String(userId));
     if (assignmentIndex === -1) {
       return res.status(403).json({ success: false, message: "You are not assigned to this task" });
     }
 
-    todo.assignments[assignmentIndex].status = status;
-    todo.assignments[assignmentIndex].completionRemarks = completionRemarks || todo.assignments[assignmentIndex].completionRemarks;
-    todo.assignments[assignmentIndex].submissionAttachment = submissionAttachment || todo.assignments[assignmentIndex].submissionAttachment;
-    
-    if (status === "Completed") {
-      todo.assignments[assignmentIndex].completedAt = new Date();
-    } else {
-      todo.assignments[assignmentIndex].completedAt = null;
-    }
+    const updatedAssignment = {
+      ...assignments[assignmentIndex],
+      status,
+      completionRemarks: completionRemarks || assignments[assignmentIndex].completionRemarks,
+      submissionAttachment: submissionAttachment || assignments[assignmentIndex].submissionAttachment,
+      completedAt: status === "Completed" ? new Date().toISOString() : null
+    };
+    assignments[assignmentIndex] = updatedAssignment;
 
-    await todo.save();
+    await prisma.todo.update({
+      where: { id: todo.id },
+      data: { assignments }
+    });
 
     try {
       const io = getIo();
-      io.to(`user:${todo.createdBy}`).emit('todo_status_updated', { 
-        message: `${req.user.name} updated task status to ${status}`, 
-        todoId: todo._id,
-        userId: req.user._id,
-        status 
+      io.to(`user:${todo.createdBy}`).emit("todo_status_updated", {
+        message: `${req.user.name} updated task status to ${status}`,
+        todoId: todo.id,
+        userId: req.user.id,
+        status
       });
     } catch (e) {
-      console.log('Socket error', e);
+      console.log("Socket error", e);
     }
 
-    res.json({ success: true, message: "Status updated", data: todo.assignments[assignmentIndex] });
+    res.json({ success: true, message: "Status updated", data: updatedAssignment });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -197,22 +245,27 @@ const updateTodoStatus = async (req, res) => {
 const updateTodo = async (req, res) => {
   try {
     const { title, description, priority, dueDate, attachment } = req.body;
-    
-    const todo = await Todo.findById(req.params.id);
+
+    const todo = await prisma.todo.findUnique({ where: { id: req.params.id } });
     if (!todo) return res.status(404).json({ success: false, message: "Todo not found" });
 
-    if (String(todo.createdBy) !== String(req.user._id)) {
+    if (String(todo.createdBy) !== String(req.user.id)) {
       return res.status(403).json({ success: false, message: "Not authorized to update this task" });
     }
 
-    if (title) todo.title = title;
-    if (description !== undefined) todo.description = description;
-    if (priority) todo.priority = priority;
-    if (dueDate !== undefined) todo.dueDate = dueDate;
-    if (attachment !== undefined) todo.attachment = attachment;
+    const updateData = {};
+    if (title) updateData.title = title;
+    if (description !== undefined) updateData.description = description;
+    if (priority) updateData.priority = priority;
+    if (dueDate !== undefined) updateData.dueDate = dueDate ? new Date(dueDate) : null;
+    if (attachment !== undefined) updateData.attachment = attachment;
 
-    await todo.save();
-    res.json({ success: true, data: todo });
+    const updated = await prisma.todo.update({
+      where: { id: todo.id },
+      data: updateData
+    });
+
+    res.json({ success: true, data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -223,14 +276,14 @@ const updateTodo = async (req, res) => {
 // @access  Private
 const deleteTodo = async (req, res) => {
   try {
-    const todo = await Todo.findById(req.params.id);
+    const todo = await prisma.todo.findUnique({ where: { id: req.params.id } });
     if (!todo) return res.status(404).json({ success: false, message: "Todo not found" });
 
-    if (String(todo.createdBy) !== String(req.user._id)) {
+    if (String(todo.createdBy) !== String(req.user.id)) {
       return res.status(403).json({ success: false, message: "Not authorized to delete this task" });
     }
 
-    await Todo.findByIdAndDelete(req.params.id);
+    await prisma.todo.delete({ where: { id: req.params.id } });
     res.json({ success: true, message: "Todo deleted successfully" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

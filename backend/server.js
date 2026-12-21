@@ -4,36 +4,71 @@ const cors = require("cors");
 const helmet = require("helmet");
 const cookieParser = require("cookie-parser");
 const connectDB = require("./src/config/db");
-if (process.env.NODE_ENV !== 'test') {
-  const dns = require("node:dns");
-  dns.setServers(['8.8.8.8', '8.8.4.4']);
-}
+const { idCompatMiddleware } = require("./src/middleware/idCompatMiddleware");
 
-// Routes 
+// Routes
 const authRoutes = require("./src/routes/authRoutes");
 const dashboardRoutes = require("./src/routes/dashboardRoutes");
 
 const app = express();
+
 // Socket is initialized conditionally later
 let server, initSocket;
-if (process.env.NODE_ENV !== 'test') {
+if (process.env.NODE_ENV !== "test") {
   const http = require("http");
   initSocket = require("./src/utils/socket").initSocket;
   server = http.createServer(app);
   initSocket(server);
 }
 
+// CORS origins (Render + Firebase Hosting + local dev)
+const defaultDevOrigins = ["http://localhost:5173", "http://127.0.0.1:5173"];
+const envOrigins = (process.env.CORS_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+const allowedOrigins = Array.from(
+  new Set([
+    ...defaultDevOrigins,
+    ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL.trim()] : []),
+    ...envOrigins,
+  ])
+);
+
 // Middleware
 app.use(helmet());
-app.use(cors({
-  origin: process.env.NODE_ENV === 'production' 
-    ? [process.env.FRONTEND_URL || 'https://study-mate-jet.vercel.app'] 
-    : ['http://localhost:5173', 'http://127.0.0.1:5173'],
-  credentials: true
-}));
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (
+        allowedOrigins.includes(origin) ||
+        /\.web\.app$/.test(origin) ||
+        /\.firebaseapp\.com$/.test(origin)
+      ) {
+        return callback(null, true);
+      }
+      if (process.env.NODE_ENV !== "production") {
+        return callback(null, true);
+      }
+      return callback(new Error("Not allowed by CORS"));
+    },
+    credentials: true,
+  })
+);
 app.use(cookieParser());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use(idCompatMiddleware);
+
+// Health check endpoints
+app.get("/health", (req, res) => {
+  res.status(200).json({ ok: true, status: "ok" });
+});
+
+app.get("/api/health", (req, res) => {
+  res.status(200).json({ ok: true, status: "ok" });
+});
 
 // API Routes
 app.use("/api/auth", authRoutes);
@@ -87,16 +122,11 @@ app.use("/api/hand-raises", require("./src/routes/handRaiseRoutes"));
 app.use("/api/substitutes", require("./src/routes/substituteRoutes"));
 app.use("/api/staff-leave", require("./src/routes/staffLeaveRoutes"));
 
-// Health check endpoint
-app.get("/api/health", (req, res) => {
-  res.status(200).json({ status: "ok" });
-});
-
 app.use("/api", dashboardRoutes);
 
 // Root route
 app.get("/", (req, res) => {
-  res.json({ message: "School Management API Step 1" });
+  res.json({ message: "StudyMate API (PostgreSQL + Prisma)" });
 });
 
 // Error handling middleware
@@ -107,36 +137,12 @@ app.use((err, req, res, next) => {
 
 const PORT = process.env.PORT || 5000;
 
-if (process.env.NODE_ENV !== 'test') {
-  // Connect to MongoDB
+if (process.env.NODE_ENV !== "test") {
   connectDB().then(async () => {
-    // Sync indexes to drop old conflicting indexes (like attendance without session)
-    try {
-      const Attendance = require("./src/models/Attendance");
-      const AttendanceSession = require("./src/models/AttendanceSession");
-      await Attendance.syncIndexes();
-      await AttendanceSession.syncIndexes();
-      console.log("Indexes synced for Attendance and AttendanceSession");
-      
-      // Drop the email index on User collection that causes duplicate key error on null values
-      const User = require("./src/models/User");
-      try {
-        await User.collection.dropIndex("email_1");
-        console.log("Dropped faulty email_1 index from users collection");
-      } catch (e) {
-        // Ignored if it doesn't exist
-      }
-      await User.syncIndexes();
-    } catch (err) {
-      console.error("Index sync error:", err);
-    }
-
-    // Seed principal after DB connection
     const { seedPrincipal, seedSuperAdmin } = require("./src/utils/seed");
-    seedPrincipal();
-    seedSuperAdmin();
+    await seedPrincipal();
+    await seedSuperAdmin();
 
-    // Initialize Birthday Scheduler
     const { initBirthdayScheduler } = require("./src/services/birthdayScheduler");
     initBirthdayScheduler();
   });

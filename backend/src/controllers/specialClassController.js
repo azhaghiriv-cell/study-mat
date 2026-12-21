@@ -1,9 +1,4 @@
-const SpecialClass = require("../models/SpecialClass");
-const SpecialClassEnrollment = require("../models/SpecialClassEnrollment");
-const SpecialClassAttendance = require("../models/SpecialClassAttendance");
-const SpecialClassProgress = require("../models/SpecialClassProgress");
-const User = require("../models/User");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 const { createNotification } = require("../services/notificationService");
 
 // ==============================================
@@ -12,11 +7,36 @@ const { createNotification } = require("../services/notificationService");
 
 exports.createClass = async (req, res) => {
   try {
-    const newClass = new SpecialClass({
-      ...req.body,
-      createdBy: req.user._id
+    const {
+      title, category, description, imageUrl, instructorId,
+      eligibleStandards, eligibleSections, startDate, endDate,
+      daysOfWeek, startTime, endTime, venue, maxStudents,
+      registrationDeadline, enrollmentMode, status, skills
+    } = req.body;
+
+    const newClass = await prisma.specialClass.create({
+      data: {
+        title,
+        category,
+        description,
+        imageUrl,
+        instructorId,
+        eligibleStandards: eligibleStandards || [],
+        eligibleSections: eligibleSections || [],
+        startDate: new Date(startDate),
+        endDate: new Date(endDate),
+        daysOfWeek: daysOfWeek || [],
+        startTime,
+        endTime,
+        venue,
+        maxStudents: maxStudents !== undefined && maxStudents !== "" ? Number(maxStudents) : null,
+        registrationDeadline: registrationDeadline ? new Date(registrationDeadline) : null,
+        enrollmentMode: enrollmentMode || "Approval",
+        status: status || "Draft",
+        skills: skills || [],
+        createdBy: req.user.id
+      }
     });
-    await newClass.save();
     res.status(201).json({ success: true, data: newClass });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
@@ -25,11 +45,34 @@ exports.createClass = async (req, res) => {
 
 exports.updateClass = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
-    if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
+    const existing = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Class not found" });
 
-    Object.assign(specialClass, req.body);
-    await specialClass.save();
+    const allowed = [
+      "title", "category", "description", "imageUrl", "instructorId",
+      "eligibleStandards", "eligibleSections", "startDate", "endDate",
+      "daysOfWeek", "startTime", "endTime", "venue", "maxStudents",
+      "registrationDeadline", "enrollmentMode", "status", "skills"
+    ];
+    const data = {};
+    for (const key of allowed) {
+      if (req.body[key] !== undefined) {
+        if (key === "startDate" || key === "endDate") {
+          data[key] = new Date(req.body[key]);
+        } else if (key === "registrationDeadline") {
+          data[key] = req.body[key] ? new Date(req.body[key]) : null;
+        } else if (key === "maxStudents") {
+          data[key] = req.body[key] !== "" && req.body[key] !== null ? Number(req.body[key]) : null;
+        } else {
+          data[key] = req.body[key];
+        }
+      }
+    }
+
+    const specialClass = await prisma.specialClass.update({
+      where: { id: req.params.id },
+      data
+    });
     res.json({ success: true, data: specialClass });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
@@ -38,12 +81,13 @@ exports.updateClass = async (req, res) => {
 
 exports.publishClass = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
-    if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
+    const existing = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Class not found" });
 
-    specialClass.status = "Published";
-    specialClass.publishedAt = Date.now();
-    await specialClass.save();
+    const specialClass = await prisma.specialClass.update({
+      where: { id: req.params.id },
+      data: { status: "Published", publishedAt: new Date() }
+    });
 
     res.json({ success: true, data: specialClass });
   } catch (error) {
@@ -53,11 +97,13 @@ exports.publishClass = async (req, res) => {
 
 exports.openRegistration = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
-    if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
+    const existing = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Class not found" });
 
-    specialClass.status = "Registration Open";
-    await specialClass.save();
+    const specialClass = await prisma.specialClass.update({
+      where: { id: req.params.id },
+      data: { status: "Registration Open" }
+    });
 
     res.json({ success: true, data: specialClass });
   } catch (error) {
@@ -67,11 +113,13 @@ exports.openRegistration = async (req, res) => {
 
 exports.closeRegistration = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
-    if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
+    const existing = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Class not found" });
 
-    specialClass.status = "Registration Closed";
-    await specialClass.save();
+    const specialClass = await prisma.specialClass.update({
+      where: { id: req.params.id },
+      data: { status: "Registration Closed" }
+    });
 
     res.json({ success: true, data: specialClass });
   } catch (error) {
@@ -81,11 +129,13 @@ exports.closeRegistration = async (req, res) => {
 
 exports.startClass = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
-    if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
+    const existing = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Class not found" });
 
-    specialClass.status = "Active";
-    await specialClass.save();
+    const specialClass = await prisma.specialClass.update({
+      where: { id: req.params.id },
+      data: { status: "Active" }
+    });
 
     res.json({ success: true, data: specialClass });
   } catch (error) {
@@ -95,12 +145,13 @@ exports.startClass = async (req, res) => {
 
 exports.completeClass = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
-    if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
+    const existing = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Class not found" });
 
-    specialClass.status = "Completed";
-    specialClass.completedAt = Date.now();
-    await specialClass.save();
+    const specialClass = await prisma.specialClass.update({
+      where: { id: req.params.id },
+      data: { status: "Completed", completedAt: new Date() }
+    });
 
     res.json({ success: true, data: specialClass });
   } catch (error) {
@@ -110,21 +161,25 @@ exports.completeClass = async (req, res) => {
 
 exports.getAllClasses = async (req, res) => {
   try {
-    const query = {};
+    const where = {};
     if (req.user.role === "teacher" && !req.user.isTempPrincipal) {
-      query.instructorId = req.user._id;
-      query.status = { $ne: "Draft" }; // Teachers shouldn't see drafts they didn't create
+      where.instructorId = req.user.id;
+      where.status = { not: "Draft" }; // Teachers shouldn't see drafts they didn't create
     }
 
-    const classes = await SpecialClass.find(query)
-      .populate("instructorId", "name email profilePic designation")
-      .sort("-createdAt");
+    const classes = await prisma.specialClass.findMany({
+      where,
+      include: {
+        instructor: { select: { id: true, name: true, email: true, profilePic: true, designation: true } }
+      },
+      orderBy: { createdAt: "desc" }
+    });
 
     // Add enrollment counts
     const classesWithCounts = await Promise.all(classes.map(async (c) => {
-      const count = await SpecialClassEnrollment.countDocuments({ specialClassId: c._id, status: "Enrolled" });
-      const pendingCount = await SpecialClassEnrollment.countDocuments({ specialClassId: c._id, status: "Pending" });
-      return { ...c.toObject(), enrolledCount: count, pendingCount };
+      const count = await prisma.specialClassEnrollment.count({ where: { specialClassId: c.id, status: "Enrolled" } });
+      const pendingCount = await prisma.specialClassEnrollment.count({ where: { specialClassId: c.id, status: "Pending" } });
+      return { ...c, instructorId: c.instructor, enrolledCount: count, pendingCount };
     }));
 
     res.json({ success: true, data: classesWithCounts });
@@ -135,15 +190,29 @@ exports.getAllClasses = async (req, res) => {
 
 exports.getClassDetails = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id)
-      .populate("instructorId", "name email profilePic designation")
-      .populate("createdBy", "name");
+    const specialClass = await prisma.specialClass.findUnique({
+      where: { id: req.params.id },
+      include: {
+        instructor: { select: { id: true, name: true, email: true, profilePic: true, designation: true } },
+        creator: { select: { id: true, name: true } }
+      }
+    });
 
     if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
 
-    const enrolledCount = await SpecialClassEnrollment.countDocuments({ specialClassId: specialClass._id, status: "Enrolled" });
-    
-    res.json({ success: true, data: { ...specialClass.toObject(), enrolledCount } });
+    const enrolledCount = await prisma.specialClassEnrollment.count({
+      where: { specialClassId: specialClass.id, status: "Enrolled" }
+    });
+
+    res.json({
+      success: true,
+      data: {
+        ...specialClass,
+        instructorId: specialClass.instructor,
+        createdBy: specialClass.creator,
+        enrolledCount
+      }
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -155,29 +224,37 @@ exports.getClassDetails = async (req, res) => {
 
 exports.getEnrollments = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
+    const specialClass = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
     if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
 
     // Auth check: Must be principal or instructor
     if (req.user.role !== "principal" && !req.user.isTempPrincipal) {
-      if (specialClass.instructorId.toString() !== req.user._id.toString()) {
+      if (specialClass.instructorId !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized to view enrollments for this class" });
       }
     }
 
-    const enrollments = await SpecialClassEnrollment.find({ specialClassId: req.params.id })
-      .populate("studentId", "name studentId profilePic")
-      .sort("-requestedAt");
+    const enrollments = await prisma.specialClassEnrollment.findMany({
+      where: { specialClassId: req.params.id },
+      include: {
+        student: { select: { id: true, name: true, studentId: true, profilePic: true } }
+      },
+      orderBy: { requestedAt: "desc" }
+    });
 
-    // We need standard/section for students. Students are mapped to Classes via Class model.
-    // Let's attach class info to each student.
-    const studentIds = enrollments.map(e => e.studentId?._id).filter(id => id);
-    const classes = await Class.find({ students: { $in: studentIds } });
-    
+    const studentIds = enrollments.map(e => e.student?.id).filter(Boolean);
+    const classes = studentIds.length > 0
+      ? await prisma.class.findMany({
+          where: { students: { some: { id: { in: studentIds } } } },
+          include: { students: { select: { id: true } } }
+        })
+      : [];
+
     const enrichedEnrollments = enrollments.map(e => {
-      const studentClass = classes.find(c => c.students.some(sId => sId.toString() === e.studentId?._id.toString()));
+      const studentClass = classes.find(c => c.students.some(s => s.id === e.student?.id));
       return {
-        ...e.toObject(),
+        ...e,
+        studentId: e.student,
         standard: studentClass?.standard,
         section: studentClass?.section
       };
@@ -191,48 +268,59 @@ exports.getEnrollments = async (req, res) => {
 
 exports.approveEnrollment = async (req, res) => {
   try {
-    const enrollment = await SpecialClassEnrollment.findById(req.params.enrollmentId).populate("studentId", "name");
+    const enrollment = await prisma.specialClassEnrollment.findUnique({
+      where: { id: req.params.enrollmentId },
+      include: { student: { select: { id: true, name: true } } }
+    });
     if (!enrollment) return res.status(404).json({ success: false, message: "Enrollment not found" });
 
-    const specialClass = await SpecialClass.findById(enrollment.specialClassId);
+    const specialClass = await prisma.specialClass.findUnique({ where: { id: enrollment.specialClassId } });
 
     // Auth check
     if (req.user.role !== "principal" && !req.user.isTempPrincipal) {
-      if (specialClass.instructorId.toString() !== req.user._id.toString()) {
+      if (specialClass.instructorId !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized" });
       }
     }
 
     // Capacity check
     if (specialClass.maxStudents) {
-      const enrolledCount = await SpecialClassEnrollment.countDocuments({ specialClassId: specialClass._id, status: "Enrolled" });
+      const enrolledCount = await prisma.specialClassEnrollment.count({
+        where: { specialClassId: specialClass.id, status: "Enrolled" }
+      });
       if (enrolledCount >= specialClass.maxStudents) {
         return res.status(400).json({ success: false, message: "Class is at maximum capacity" });
       }
     }
 
-    enrollment.status = "Enrolled";
-    enrollment.approvedAt = Date.now();
-    enrollment.approvedBy = req.user._id;
-    enrollment.enrolledAt = Date.now();
-    await enrollment.save();
+    const now = new Date();
+    const updatedEnrollment = await prisma.specialClassEnrollment.update({
+      where: { id: enrollment.id },
+      data: {
+        status: "Enrolled",
+        approvedAt: now,
+        approvedBy: req.user.id,
+        enrolledAt: now
+      }
+    });
 
     // Create Initial Progress Record
-    const initialProgress = new SpecialClassProgress({
-      specialClassId: specialClass._id,
-      studentId: enrollment.studentId._id,
-      skillsProgress: specialClass.skills.map(skill => ({ skillName: skill, level: "Not Started" }))
+    await prisma.specialClassProgress.create({
+      data: {
+        specialClassId: specialClass.id,
+        studentId: enrollment.studentId,
+        skillsProgress: specialClass.skills.map(skill => ({ skillName: skill, level: "Not Started" }))
+      }
     });
-    await initialProgress.save();
 
     await createNotification({
-      recipientId: enrollment.studentId._id,
+      recipientId: enrollment.studentId,
       type: "special_class_approved",
       title: "Enrollment Approved",
       message: `Your enrollment in ${specialClass.title} has been approved.`
     });
 
-    res.json({ success: true, data: enrollment });
+    res.json({ success: true, data: updatedEnrollment });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -240,20 +328,24 @@ exports.approveEnrollment = async (req, res) => {
 
 exports.rejectEnrollment = async (req, res) => {
   try {
-    const enrollment = await SpecialClassEnrollment.findById(req.params.enrollmentId);
+    const enrollment = await prisma.specialClassEnrollment.findUnique({ where: { id: req.params.enrollmentId } });
     if (!enrollment) return res.status(404).json({ success: false, message: "Enrollment not found" });
 
-    const specialClass = await SpecialClass.findById(enrollment.specialClassId);
+    const specialClass = await prisma.specialClass.findUnique({ where: { id: enrollment.specialClassId } });
     if (req.user.role !== "principal" && !req.user.isTempPrincipal) {
-      if (specialClass.instructorId.toString() !== req.user._id.toString()) {
+      if (specialClass.instructorId !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized" });
       }
     }
 
-    enrollment.status = "Rejected";
-    enrollment.rejectedAt = Date.now();
-    enrollment.rejectedBy = req.user._id;
-    await enrollment.save();
+    const updatedEnrollment = await prisma.specialClassEnrollment.update({
+      where: { id: enrollment.id },
+      data: {
+        status: "Rejected",
+        rejectedAt: new Date(),
+        rejectedBy: req.user.id
+      }
+    });
 
     await createNotification({
       recipientId: enrollment.studentId,
@@ -262,7 +354,7 @@ exports.rejectEnrollment = async (req, res) => {
       message: `Your enrollment request for ${specialClass.title} was rejected.`
     });
 
-    res.json({ success: true, data: enrollment });
+    res.json({ success: true, data: updatedEnrollment });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -274,59 +366,73 @@ exports.rejectEnrollment = async (req, res) => {
 
 exports.getAvailableClasses = async (req, res) => {
   try {
-    let studentIds = [req.user._id];
+    let studentIds = [req.user.id];
     let standards = [];
     let sections = [];
 
     if (req.user.role === "parent") {
-      const parentUser = await User.findById(req.user._id).populate("children");
+      const parentUser = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        include: { children: { select: { id: true } } }
+      });
       if (parentUser && parentUser.children && parentUser.children.length > 0) {
-        studentIds = parentUser.children.map(c => c._id || c);
-        const childrenClasses = await Class.find({ students: { $in: studentIds } });
+        studentIds = parentUser.children.map(c => c.id);
+        const childrenClasses = await prisma.class.findMany({
+          where: { students: { some: { id: { in: studentIds } } } }
+        });
         standards = childrenClasses.map(c => c.standard);
         sections = childrenClasses.map(c => c.section);
       }
     } else {
-      const studentClass = await Class.findOne({ students: req.user._id });
+      const studentClass = await prisma.class.findFirst({
+        where: { students: { some: { id: req.user.id } } }
+      });
       if (studentClass) {
         standards.push(studentClass.standard);
         sections.push(studentClass.section);
       }
     }
 
-    const query = {
-      status: { $in: ["Published", "Registration Open", "Active", "Registration Closed"] },
-    };
-
-    const classes = await SpecialClass.find(query)
-      .populate("instructorId", "name profilePic designation")
-      .sort("-createdAt");
+    const classes = await prisma.specialClass.findMany({
+      where: {
+        status: { in: ["Published", "Registration Open", "Active", "Registration Closed"] }
+      },
+      include: {
+        instructor: { select: { id: true, name: true, profilePic: true, designation: true } }
+      },
+      orderBy: { createdAt: "desc" }
+    });
 
     // Filter by standard/section logic
-    let availableClasses = classes.filter(c => {
+    const availableClasses = classes.filter(c => {
       if (c.eligibleStandards.length > 0 && !c.eligibleStandards.includes("All Students")) {
-         const hasMatchingStandard = standards.some(std => c.eligibleStandards.includes(std));
-         if (!hasMatchingStandard) return false;
+        const hasMatchingStandard = standards.some(std => c.eligibleStandards.includes(std));
+        if (!hasMatchingStandard) return false;
       }
       if (c.eligibleSections.length > 0) {
-         const hasMatchingSection = sections.some(sec => c.eligibleSections.includes(sec));
-         if (!hasMatchingSection) return false;
+        const hasMatchingSection = sections.some(sec => c.eligibleSections.includes(sec));
+        if (!hasMatchingSection) return false;
       }
       return true;
     });
 
     // Get user's or children's existing enrollments
-    const enrollments = await SpecialClassEnrollment.find({ studentId: { $in: studentIds } });
-    
+    const enrollments = await prisma.specialClassEnrollment.findMany({
+      where: { studentId: { in: studentIds } }
+    });
+
     // Attach enrollment status and capacity
     const enrichedClasses = await Promise.all(availableClasses.map(async (c) => {
-      const myEnrollment = enrollments.find(e => e.specialClassId.toString() === c._id.toString());
-      const enrolledCount = await SpecialClassEnrollment.countDocuments({ specialClassId: c._id, status: "Enrolled" });
-      
+      const myEnrollment = enrollments.find(e => e.specialClassId === c.id);
+      const enrolledCount = await prisma.specialClassEnrollment.count({
+        where: { specialClassId: c.id, status: "Enrolled" }
+      });
+
       return {
-        ...c.toObject(),
+        ...c,
+        instructorId: c.instructor,
         myStatus: myEnrollment ? myEnrollment.status : null,
-        myEnrollmentId: myEnrollment ? myEnrollment._id : null,
+        myEnrollmentId: myEnrollment ? myEnrollment.id : null,
         enrolledCount
       };
     }));
@@ -339,7 +445,7 @@ exports.getAvailableClasses = async (req, res) => {
 
 exports.submitInterest = async (req, res) => {
   try {
-    const specialClass = await SpecialClass.findById(req.params.id);
+    const specialClass = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
     if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
 
     if (specialClass.status !== "Registration Open") {
@@ -350,53 +456,64 @@ exports.submitInterest = async (req, res) => {
       return res.status(400).json({ success: false, message: "Registration deadline has passed" });
     }
 
-    let targetStudentId = req.user._id;
+    let targetStudentId = req.user.id;
     if (req.user.role === "parent") {
-      const parentUser = await User.findById(req.user._id);
+      const parentUser = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        include: { children: { select: { id: true } } }
+      });
       if (parentUser && parentUser.children && parentUser.children.length > 0) {
-        targetStudentId = parentUser.children[0];
+        targetStudentId = parentUser.children[0].id;
       } else {
         return res.status(400).json({ success: false, message: "No linked children found" });
       }
     }
 
-    const existingEnrollment = await SpecialClassEnrollment.findOne({ specialClassId: specialClass._id, studentId: targetStudentId });
+    const existingEnrollment = await prisma.specialClassEnrollment.findUnique({
+      where: { specialClassId_studentId: { specialClassId: specialClass.id, studentId: targetStudentId } }
+    });
     if (existingEnrollment) {
       return res.status(400).json({ success: false, message: "You have already submitted an interest or are enrolled" });
     }
 
-    const enrolledCount = await SpecialClassEnrollment.countDocuments({ specialClassId: specialClass._id, status: "Enrolled" });
+    const enrolledCount = await prisma.specialClassEnrollment.count({
+      where: { specialClassId: specialClass.id, status: "Enrolled" }
+    });
     const isFull = specialClass.maxStudents && enrolledCount >= specialClass.maxStudents;
 
     let initialStatus = "Interested";
     if (specialClass.enrollmentMode === "Approval") {
       initialStatus = "Pending";
     } else if (specialClass.enrollmentMode === "Direct") {
-      if (isFull) {
-        initialStatus = "Waitlisted";
-      } else {
-        initialStatus = "Enrolled";
-      }
+      initialStatus = isFull ? "Waitlisted" : "Enrolled";
     }
 
-    const enrollment = new SpecialClassEnrollment({
-      specialClassId: specialClass._id,
-      studentId: targetStudentId,
-      status: initialStatus,
-      enrolledAt: initialStatus === "Enrolled" ? Date.now() : undefined,
-      waitlistPosition: initialStatus === "Waitlisted" ? await SpecialClassEnrollment.countDocuments({ specialClassId: specialClass._id, status: "Waitlisted" }) + 1 : undefined
+    let waitlistPosition = null;
+    if (initialStatus === "Waitlisted") {
+      const waitlistedCount = await prisma.specialClassEnrollment.count({
+        where: { specialClassId: specialClass.id, status: "Waitlisted" }
+      });
+      waitlistPosition = waitlistedCount + 1;
+    }
+
+    const enrollment = await prisma.specialClassEnrollment.create({
+      data: {
+        specialClassId: specialClass.id,
+        studentId: targetStudentId,
+        status: initialStatus,
+        enrolledAt: initialStatus === "Enrolled" ? new Date() : null,
+        waitlistPosition
+      }
     });
-    
-    await enrollment.save();
 
     if (initialStatus === "Enrolled") {
-      // Create initial progress
-      const initialProgress = new SpecialClassProgress({
-        specialClassId: specialClass._id,
-        studentId: targetStudentId,
-        skillsProgress: specialClass.skills.map(skill => ({ skillName: skill, level: "Not Started" }))
+      await prisma.specialClassProgress.create({
+        data: {
+          specialClassId: specialClass.id,
+          studentId: targetStudentId,
+          skillsProgress: specialClass.skills.map(skill => ({ skillName: skill, level: "Not Started" }))
+        }
       });
-      await initialProgress.save();
     }
 
     res.status(201).json({ success: true, data: enrollment, message: `Successfully ${initialStatus.toLowerCase()}` });
@@ -407,46 +524,72 @@ exports.submitInterest = async (req, res) => {
 
 exports.getMyClasses = async (req, res) => {
   try {
-    let studentIds = [req.user._id];
+    let studentIds = [req.user.id];
 
     if (req.user.role === "parent") {
-      const parentUser = await User.findById(req.user._id).populate("children");
+      const parentUser = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        include: { children: { select: { id: true } } }
+      });
       if (parentUser && parentUser.children && parentUser.children.length > 0) {
-        studentIds = parentUser.children.map(c => c._id || c);
+        studentIds = parentUser.children.map(c => c.id);
       } else {
         studentIds = []; // No children linked
       }
     }
 
-    const enrollments = await SpecialClassEnrollment.find({ 
-      studentId: { $in: studentIds }, 
-      status: { $in: ["Enrolled", "Completed"] } 
-    }).populate("studentId", "name studentId").populate({
-      path: "specialClassId",
-      populate: { path: "instructorId", select: "name" }
-    });
+    const enrollments = studentIds.length > 0
+      ? await prisma.specialClassEnrollment.findMany({
+          where: {
+            studentId: { in: studentIds },
+            status: { in: ["Enrolled", "Completed"] }
+          },
+          include: {
+            student: { select: { id: true, name: true, studentId: true } },
+            specialClass: {
+              include: {
+                instructor: { select: { id: true, name: true } }
+              }
+            }
+          }
+        })
+      : [];
 
     const enriched = await Promise.all(enrollments.map(async (e) => {
-      const sc = e.specialClassId;
+      const sc = {
+        ...e.specialClass,
+        instructorId: e.specialClass.instructor
+      };
+
       // Get attendance stats
-      const totalSessions = await SpecialClassAttendance.distinct("date", { specialClassId: sc._id });
-      const presentSessions = await SpecialClassAttendance.countDocuments({ specialClassId: sc._id, studentId: e.studentId._id, status: "Present" });
-      
+      const totalSessions = await prisma.specialClassAttendance.findMany({
+        where: { specialClassId: sc.id },
+        distinct: ["date"],
+        select: { date: true }
+      });
+      const presentSessions = await prisma.specialClassAttendance.count({
+        where: { specialClassId: sc.id, studentId: e.studentId, status: "Present" }
+      });
+
       const attendancePercent = totalSessions.length > 0 ? Math.round((presentSessions / totalSessions.length) * 100) : 100;
-      
+
       // Get progress
-      const progress = await SpecialClassProgress.findOne({ specialClassId: sc._id, studentId: e.studentId._id });
+      const progress = await prisma.specialClassProgress.findUnique({
+        where: { specialClassId_studentId: { specialClassId: sc.id, studentId: e.studentId } }
+      });
 
       return {
-        ...e.toObject(),
+        ...e,
+        studentId: e.student,
+        specialClassId: sc,
         specialClass: sc,
-        studentName: e.studentId?.name, // Add student name for parent view differentiation
+        studentName: e.student?.name, // Add student name for parent view differentiation
         attendance: {
           present: presentSessions,
           total: totalSessions.length,
           percentage: attendancePercent
         },
-        progress: progress ? progress.toObject() : null
+        progress: progress || null
       };
     }));
 
@@ -465,7 +608,9 @@ exports.getAttendance = async (req, res) => {
     const { date } = req.query;
     if (!date) return res.status(400).json({ success: false, message: "Date is required (YYYY-MM-DD)" });
 
-    const attendance = await SpecialClassAttendance.find({ specialClassId: req.params.id, date });
+    const attendance = await prisma.specialClassAttendance.findMany({
+      where: { specialClassId: req.params.id, date }
+    });
     res.json({ success: true, data: attendance });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -479,25 +624,41 @@ exports.markAttendance = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid payload" });
     }
 
-    const specialClass = await SpecialClass.findById(req.params.id);
+    const specialClass = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
     if (!specialClass) return res.status(404).json({ success: false, message: "Class not found" });
 
     // Validate Auth
     if (req.user.role !== "principal" && !req.user.isTempPrincipal) {
-      if (specialClass.instructorId.toString() !== req.user._id.toString()) {
+      if (specialClass.instructorId !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized" });
       }
     }
 
-    const bulkOps = records.map(record => ({
-      updateOne: {
-        filter: { specialClassId: specialClass._id, studentId: record.studentId, date },
-        update: { $set: { status: record.status, markedBy: req.user._id } },
-        upsert: true
-      }
-    }));
+    await prisma.$transaction(
+      records.map(record =>
+        prisma.specialClassAttendance.upsert({
+          where: {
+            specialClassId_studentId_date: {
+              specialClassId: specialClass.id,
+              studentId: record.studentId,
+              date
+            }
+          },
+          update: {
+            status: record.status,
+            markedBy: req.user.id
+          },
+          create: {
+            specialClassId: specialClass.id,
+            studentId: record.studentId,
+            date,
+            status: record.status,
+            markedBy: req.user.id
+          }
+        })
+      )
+    );
 
-    await SpecialClassAttendance.bulkWrite(bulkOps);
     res.json({ success: true, message: "Attendance saved successfully" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -506,9 +667,14 @@ exports.markAttendance = async (req, res) => {
 
 exports.getAllProgress = async (req, res) => {
   try {
-    const progress = await SpecialClassProgress.find({ specialClassId: req.params.id })
-      .populate("studentId", "name studentId profilePic");
-    res.json({ success: true, data: progress });
+    const progress = await prisma.specialClassProgress.findMany({
+      where: { specialClassId: req.params.id },
+      include: {
+        student: { select: { id: true, name: true, studentId: true, profilePic: true } }
+      }
+    });
+    const formatted = progress.map(p => ({ ...p, studentId: p.student }));
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -518,22 +684,28 @@ exports.updateProgress = async (req, res) => {
   try {
     const { skillsProgress, feedback } = req.body;
 
-    const progress = await SpecialClassProgress.findOne({ specialClassId: req.params.id, studentId: req.params.studentId });
+    const progress = await prisma.specialClassProgress.findUnique({
+      where: { specialClassId_studentId: { specialClassId: req.params.id, studentId: req.params.studentId } }
+    });
     if (!progress) return res.status(404).json({ success: false, message: "Progress record not found" });
 
-    const specialClass = await SpecialClass.findById(req.params.id);
+    const specialClass = await prisma.specialClass.findUnique({ where: { id: req.params.id } });
     if (req.user.role !== "principal" && !req.user.isTempPrincipal) {
-      if (specialClass.instructorId.toString() !== req.user._id.toString()) {
+      if (specialClass.instructorId !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized" });
       }
     }
 
-    progress.skillsProgress = skillsProgress;
-    progress.feedback = feedback;
-    progress.updatedBy = req.user._id;
-    await progress.save();
+    const updated = await prisma.specialClassProgress.update({
+      where: { id: progress.id },
+      data: {
+        skillsProgress,
+        feedback,
+        updatedBy: req.user.id
+      }
+    });
 
-    res.json({ success: true, message: "Progress updated successfully", data: progress });
+    res.json({ success: true, message: "Progress updated successfully", data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -541,12 +713,21 @@ exports.updateProgress = async (req, res) => {
 
 exports.getAnalytics = async (req, res) => {
   try {
-    const totalClasses = await SpecialClass.countDocuments();
-    const activeClasses = await SpecialClass.countDocuments({ status: "Active" });
-    const publishedClasses = await SpecialClass.countDocuments({ status: "Published" });
-    const completedClasses = await SpecialClass.countDocuments({ status: "Completed" });
-    const totalEnrollments = await SpecialClassEnrollment.countDocuments({ status: "Enrolled" });
-    const pendingRequests = await SpecialClassEnrollment.countDocuments({ status: "Pending" });
+    const [
+      totalClasses,
+      activeClasses,
+      publishedClasses,
+      completedClasses,
+      totalEnrollments,
+      pendingRequests
+    ] = await Promise.all([
+      prisma.specialClass.count(),
+      prisma.specialClass.count({ where: { status: "Active" } }),
+      prisma.specialClass.count({ where: { status: "Published" } }),
+      prisma.specialClass.count({ where: { status: "Completed" } }),
+      prisma.specialClassEnrollment.count({ where: { status: "Enrolled" } }),
+      prisma.specialClassEnrollment.count({ where: { status: "Pending" } })
+    ]);
 
     res.json({
       success: true,

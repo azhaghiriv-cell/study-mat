@@ -1,10 +1,17 @@
-const Report = require("../models/Report");
-const ReportMessage = require("../models/ReportMessage");
-const User = require("../models/User");
-const Class = require("../models/Class");
-const Enrollment = require("../models/Enrollment");
-const TeacherAssignment = require("../models/TeacherAssignment");
-const Notification = require("../models/Notification");
+const { prisma } = require("../config/prisma");
+const { generateReportId } = require("../utils/prismaHelpers");
+
+const formatReport = (report) => {
+  if (!report) return report;
+  const { reporter, assignee, relatedStudent, class: cls, ...rest } = report;
+  return {
+    ...rest,
+    ...(reporter !== undefined ? { reporterId: reporter } : {}),
+    ...(assignee !== undefined ? { assignedTo: assignee } : {}),
+    ...(relatedStudent !== undefined ? { relatedStudentId: relatedStudent } : {}),
+    ...(cls !== undefined ? { classId: cls } : {}),
+  };
+};
 
 // Create Report
 exports.createReport = async (req, res) => {
@@ -20,68 +27,78 @@ exports.createReport = async (req, res) => {
     // Logic to determine assignedTo
     if (reporterRole === "student" || reporterRole === "parent") {
       let activeClassId = classId;
-      
+
       // If student/parent didn't pass classId, try to find it via Enrollment
       if (!activeClassId) {
         const studentIdToUse = reporterRole === "student" ? reporterId : relatedStudentId;
-        const enrollment = await Enrollment.findOne({ studentId: studentIdToUse, status: "Active" }).sort({ createdAt: -1 });
-        if (enrollment) {
-          activeClassId = enrollment.classId;
+        if (studentIdToUse) {
+          const enrollment = await prisma.enrollment.findFirst({
+            where: { studentId: studentIdToUse, status: { in: ["Active", "active"] } },
+            orderBy: { createdAt: "desc" },
+          });
+          if (enrollment) {
+            activeClassId = enrollment.classId;
+          }
         }
       }
 
       if (category === "Teacher-Related Complaint") {
         // Route to principal directly
-        const principal = await User.findOne({ role: "principal", schoolId });
-        if (principal) assignedTo = principal._id;
+        const principal = await prisma.user.findFirst({ where: { role: "principal", schoolId } });
+        if (principal) assignedTo = principal.id;
       } else if (activeClassId) {
         // Find Class Teacher
-        const classDoc = await Class.findById(activeClassId);
+        const classDoc = await prisma.class.findUnique({ where: { id: activeClassId } });
         if (classDoc && classDoc.teacherId) {
           assignedTo = classDoc.teacherId;
           assignedRole = "teacher";
         } else {
           // fallback to principal
-          const principal = await User.findOne({ role: "principal", schoolId });
-          if (principal) assignedTo = principal._id;
+          const principal = await prisma.user.findFirst({ where: { role: "principal", schoolId } });
+          if (principal) assignedTo = principal.id;
         }
       } else {
-        const principal = await User.findOne({ role: "principal", schoolId });
-        if (principal) assignedTo = principal._id;
+        const principal = await prisma.user.findFirst({ where: { role: "principal", schoolId } });
+        if (principal) assignedTo = principal.id;
       }
     } else if (reporterRole === "teacher") {
       // Teachers report to principal
-      const principal = await User.findOne({ role: "principal", schoolId });
-      if (principal) assignedTo = principal._id;
+      const principal = await prisma.user.findFirst({ where: { role: "principal", schoolId } });
+      if (principal) assignedTo = principal.id;
     }
 
-    const report = new Report({
-      title,
-      category,
-      description,
-      priority: priority || "Normal",
-      reporterId,
-      reporterRole,
-      relatedStudentId,
-      classId,
-      sectionId,
-      assignedTo,
-      assignedRole,
-      schoolId,
-      history: [{ oldStatus: null, newStatus: "SUBMITTED", changedBy: reporterId, reason: "Report Created" }]
-    });
+    const reportId = await generateReportId();
 
-    await report.save();
+    const report = await prisma.report.create({
+      data: {
+        reportId,
+        title,
+        category,
+        description,
+        priority: priority || "Normal",
+        reporterId,
+        reporterRole,
+        relatedStudentId: relatedStudentId || null,
+        classId: classId || null,
+        sectionId: sectionId || null,
+        assignedTo,
+        assignedRole,
+        schoolId: schoolId || null,
+        history: [{ oldStatus: null, newStatus: "SUBMITTED", changedBy: reporterId, reason: "Report Created" }],
+      },
+    });
 
     // Send notification
     if (assignedTo) {
-      await Notification.create({
-        recipientId: assignedTo,
-        title: "New Report Submitted",
-        message: `A new ${priority || 'Normal'} priority report has been assigned to you.`,
-        type: "Report",
-        relatedId: report._id,
-        relatedModel: "Report"
+      await prisma.notification.create({
+        data: {
+          recipientId: assignedTo,
+          title: "New Report Submitted",
+          message: `A new ${priority || "Normal"} priority report has been assigned to you.`,
+          type: "Report",
+          relatedId: report.id,
+          relatedModel: "Report",
+        },
       });
     }
 
@@ -96,30 +113,34 @@ exports.getReports = async (req, res) => {
   try {
     const userId = req.user.id;
     const role = req.user.role;
-    
-    let query = {};
+
+    const where = {};
     if (role === "student" || role === "parent") {
-      query = { reporterId: userId };
+      where.reporterId = userId;
     } else if (role === "teacher") {
       // Teachers can see reports assigned to them OR reports they created
-      query = { $or: [{ assignedTo: userId }, { reporterId: userId }] };
+      where.OR = [{ assignedTo: userId }, { reporterId: userId }];
     } else if (role === "principal") {
-      query = { schoolId: req.user.schoolId };
+      where.schoolId = req.user.schoolId;
     }
 
     // Filters
-    if (req.query.status) query.status = req.query.status;
-    if (req.query.priority) query.priority = req.query.priority;
-    if (req.query.category) query.category = req.query.category;
+    if (req.query.status) where.status = req.query.status;
+    if (req.query.priority) where.priority = req.query.priority;
+    if (req.query.category) where.category = req.query.category;
 
-    const reports = await Report.find(query)
-      .populate("reporterId", "name email")
-      .populate("assignedTo", "name email role")
-      .populate("relatedStudentId", "name")
-      .populate("classId", "className")
-      .sort({ createdAt: -1 });
+    const reports = await prisma.report.findMany({
+      where,
+      include: {
+        reporter: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true, role: true } },
+        relatedStudent: { select: { id: true, name: true } },
+        class: { select: { id: true, className: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
 
-    res.status(200).json({ success: true, data: reports });
+    res.status(200).json({ success: true, data: reports.map(formatReport) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -128,36 +149,67 @@ exports.getReports = async (req, res) => {
 // Get Single Report
 exports.getReportDetails = async (req, res) => {
   try {
-    const report = await Report.findById(req.params.id)
-      .populate("reporterId", "name email role profilePic")
-      .populate("assignedTo", "name email role")
-      .populate("relatedStudentId", "name")
-      .populate("classId", "className")
-      .populate("history.changedBy", "name role");
+    const report = await prisma.report.findUnique({
+      where: { id: req.params.id },
+      include: {
+        reporter: { select: { id: true, name: true, email: true, role: true, profilePic: true } },
+        assignee: { select: { id: true, name: true, email: true, role: true } },
+        relatedStudent: { select: { id: true, name: true } },
+        class: { select: { id: true, className: true } },
+      },
+    });
 
     if (!report) return res.status(404).json({ success: false, message: "Report not found" });
 
     // Authorization check
     if (req.user.role === "student" || req.user.role === "parent") {
-      if (report.reporterId._id.toString() !== req.user.id.toString()) {
+      if (report.reporter.id !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized" });
       }
     } else if (req.user.role === "teacher") {
-      if (report.assignedTo?._id.toString() !== req.user.id.toString() && report.reporterId._id.toString() !== req.user.id.toString()) {
+      if (report.assignee?.id !== req.user.id && report.reporter.id !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized" });
       }
     }
 
-    const messagesQuery = { reportId: report._id };
+    // Populate history.changedBy
+    const rawHistory = Array.isArray(report.history) ? report.history : [];
+    const changedByIds = [...new Set(rawHistory.map((h) => h.changedBy).filter((id) => typeof id === "string"))];
+    let userMap = new Map();
+    if (changedByIds.length > 0) {
+      const users = await prisma.user.findMany({
+        where: { id: { in: changedByIds } },
+        select: { id: true, name: true, role: true },
+      });
+      userMap = new Map(users.map((u) => [u.id, u]));
+    }
+    const populatedHistory = rawHistory.map((h) => ({
+      ...h,
+      changedBy: typeof h.changedBy === "string" ? userMap.get(h.changedBy) || h.changedBy : h.changedBy,
+    }));
+
+    const formattedReport = {
+      ...formatReport(report),
+      history: populatedHistory,
+    };
+
+    const messagesWhere = { reportId: report.id };
     if (req.user.role === "student" || req.user.role === "parent") {
-      messagesQuery.isInternalNote = false;
+      messagesWhere.isInternalNote = false;
     }
 
-    const messages = await ReportMessage.find(messagesQuery)
-      .populate("senderId", "name role profilePic")
-      .sort({ createdAt: 1 });
+    const messages = await prisma.reportMessage.findMany({
+      where: messagesWhere,
+      include: { sender: { select: { id: true, name: true, role: true, profilePic: true } } },
+      orderBy: { createdAt: "asc" },
+    });
 
-    res.status(200).json({ success: true, data: { report, messages } });
+    const formattedMessages = messages.map(({ sender, ...rest }) => ({
+      ...rest,
+      senderId: sender,
+    }));
+
+    res.status(200).json({ success: true, data: { report: formattedReport, messages: formattedMessages } });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -167,7 +219,7 @@ exports.getReportDetails = async (req, res) => {
 exports.updateReport = async (req, res) => {
   try {
     const { status, assignedTo, priority } = req.body;
-    const report = await Report.findById(req.params.id);
+    const report = await prisma.report.findUnique({ where: { id: req.params.id } });
     if (!report) return res.status(404).json({ success: false, message: "Report not found" });
 
     // Only Teacher assigned or Principal can update
@@ -179,42 +231,53 @@ exports.updateReport = async (req, res) => {
     let changed = false;
     let reason = "Status updated";
 
+    const updateData = {};
     if (status && status !== report.status) {
-      report.status = status;
+      updateData.status = status;
       changed = true;
     }
     if (priority && priority !== report.priority) {
-      report.priority = priority;
+      updateData.priority = priority;
     }
-    if (assignedTo && assignedTo !== report.assignedTo?.toString() && req.user.role === "principal") {
-      report.assignedTo = assignedTo;
-      const newUser = await User.findById(assignedTo);
-      report.assignedRole = newUser?.role || "teacher";
+    if (assignedTo && assignedTo !== report.assignedTo && req.user.role === "principal") {
+      updateData.assignedTo = assignedTo;
+      const newUser = await prisma.user.findUnique({ where: { id: assignedTo } });
+      updateData.assignedRole = newUser?.role || "teacher";
       reason = "Report Reassigned";
       changed = true;
     }
 
     if (changed) {
-      report.history.push({
+      const historyArr = Array.isArray(report.history) ? [...report.history] : [];
+      historyArr.push({
         oldStatus,
-        newStatus: report.status,
+        newStatus: updateData.status || report.status,
         changedBy: req.user.id,
-        reason
+        reason,
       });
-      
+      updateData.history = historyArr;
+    }
+
+    const updatedReport = await prisma.report.update({
+      where: { id: report.id },
+      data: updateData,
+    });
+
+    if (changed) {
       // Notify reporter
-      await Notification.create({
-        recipientId: report.reporterId,
-        title: "Report Status Updated",
-        message: `Your report ${report.reportId} status is now ${report.status}`,
-        type: "Report",
-        relatedId: report._id,
-        relatedModel: "Report"
+      await prisma.notification.create({
+        data: {
+          recipientId: report.reporterId,
+          title: "Report Status Updated",
+          message: `Your report ${report.reportId} status is now ${updatedReport.status}`,
+          type: "Report",
+          relatedId: report.id,
+          relatedModel: "Report",
+        },
       });
     }
 
-    await report.save();
-    res.status(200).json({ success: true, data: report });
+    res.status(200).json({ success: true, data: updatedReport });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -224,49 +287,59 @@ exports.updateReport = async (req, res) => {
 exports.addMessage = async (req, res) => {
   try {
     const { message, isInternalNote } = req.body;
-    const report = await Report.findById(req.params.id);
+    const report = await prisma.report.findUnique({ where: { id: req.params.id } });
     if (!report) return res.status(404).json({ success: false, message: "Report not found" });
 
     // Auth check similar to get
     if (req.user.role === "student" || req.user.role === "parent") {
-      if (report.reporterId.toString() !== req.user.id.toString()) {
+      if (report.reporterId !== req.user.id) {
         return res.status(403).json({ success: false, message: "Unauthorized" });
       }
     }
 
-    const reportMessage = new ReportMessage({
-      reportId: report._id,
-      senderId: req.user.id,
-      senderRole: req.user.role,
-      message,
-      isInternalNote: req.user.role === "student" || req.user.role === "parent" ? false : (isInternalNote || false)
-    });
+    const internalFlag =
+      req.user.role === "student" || req.user.role === "parent" ? false : Boolean(isInternalNote);
 
-    await reportMessage.save();
+    const reportMessage = await prisma.reportMessage.create({
+      data: {
+        reportId: report.id,
+        senderId: req.user.id,
+        senderRole: req.user.role,
+        message,
+        isInternalNote: internalFlag,
+      },
+    });
 
     // Auto update status if a staff replies
     if (req.user.role !== "student" && req.user.role !== "parent" && report.status === "SUBMITTED") {
-      report.status = "IN_PROGRESS";
-      report.history.push({
+      const historyArr = Array.isArray(report.history) ? [...report.history] : [];
+      historyArr.push({
         oldStatus: "SUBMITTED",
         newStatus: "IN_PROGRESS",
         changedBy: req.user.id,
-        reason: "Staff replied to report"
+        reason: "Staff replied to report",
       });
-      await report.save();
+      await prisma.report.update({
+        where: { id: report.id },
+        data: {
+          status: "IN_PROGRESS",
+          history: historyArr,
+        },
+      });
     }
 
     // Notify counterpart
-    const notifyUserId = (req.user.id.toString() === report.reporterId.toString()) ? report.assignedTo : report.reporterId;
+    const notifyUserId = req.user.id === report.reporterId ? report.assignedTo : report.reporterId;
     if (notifyUserId && !reportMessage.isInternalNote) {
-      const roleStr = (req.user.id.toString() === report.reporterId.toString()) ? report.assignedRole : report.reporterRole;
-      await Notification.create({
-        recipientId: notifyUserId,
-        title: "New Message on Report",
-        message: `New reply on report ${report.reportId}`,
-        type: "Report",
-        relatedId: report._id,
-        relatedModel: "Report"
+      await prisma.notification.create({
+        data: {
+          recipientId: notifyUserId,
+          title: "New Message on Report",
+          message: `New reply on report ${report.reportId}`,
+          type: "Report",
+          relatedId: report.id,
+          relatedModel: "Report",
+        },
       });
     }
 

@@ -1,9 +1,4 @@
-const User = require("../models/User");
-const ExamMark = require("../models/ExamMark");
-const Attendance = require("../models/Attendance");
-const Homework = require("../models/Homework");
-const HomeworkSubmission = require("../models/HomeworkSubmission");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 const openRouterService = require("../services/openRouterService");
 
 // In-memory cache for Class AI analysis results
@@ -18,32 +13,41 @@ const calculatePercentage = (part, total) => (total > 0 ? Math.round((part / tot
 exports.getClassAnalytics = async (req, res) => {
   try {
     const { classId } = req.params;
-    
-    const targetClass = await Class.findById(classId).populate("students", "name studentId status").populate("subjects", "name code");
+
+    const targetClass = await prisma.class.findUnique({
+      where: { id: classId },
+      include: {
+        students: { select: { id: true, name: true, studentId: true, status: true } },
+        subjects: { select: { id: true, name: true, code: true } }
+      }
+    });
     if (!targetClass) return res.status(404).json({ success: false, message: "Class not found" });
 
-    const studentIds = targetClass.students.map(s => s._id);
+    const studentIds = targetClass.students.map(s => s.id);
     const totalEnrolled = studentIds.length;
 
     // Exams
-    const examMarks = await ExamMark.find({ studentId: { $in: studentIds } });
-    const studentsWithExams = new Set(examMarks.map(m => m.studentId.toString())).size;
-    
+    const examMarks = studentIds.length > 0
+      ? await prisma.examMark.findMany({ where: { studentId: { in: studentIds } } })
+      : [];
+    const studentsWithExams = new Set(examMarks.map(m => m.studentId)).size;
+
     const validMarks = examMarks.filter(m => m.marksObtained != null && !m.isAbsent);
-    const overallAvg = validMarks.length > 0 
-      ? validMarks.reduce((acc, curr) => acc + curr.marksObtained, 0) / validMarks.length 
+    const overallAvg = validMarks.length > 0
+      ? validMarks.reduce((acc, curr) => acc + curr.marksObtained, 0) / validMarks.length
       : 0;
 
     // Attendance
-    const attendanceRecs = await Attendance.find({ classId });
+    const attendanceRecs = await prisma.attendance.findMany({ where: { classId } });
     const presentCount = attendanceRecs.filter(a => a.status === "present").length;
     const avgAttendance = calculatePercentage(presentCount, attendanceRecs.length);
 
     // Homework
-    const homeworks = await Homework.find({ classId });
-    const homeworkIds = homeworks.map(hw => hw._id);
+    const [homeworks, submissions] = await Promise.all([
+      prisma.homework.findMany({ where: { classId } }),
+      prisma.homeworkSubmission.findMany({ where: { classId } })
+    ]);
     const totalExpectedSubmissions = homeworks.length * totalEnrolled;
-    const submissions = await HomeworkSubmission.find({ classId });
     const submissionPercentage = calculatePercentage(submissions.length, totalExpectedSubmissions);
 
     res.json({
@@ -53,7 +57,7 @@ exports.getClassAnalytics = async (req, res) => {
         studentsWithExams,
         classAveragePercentage: Math.round(overallAvg * 100) / 100,
         averageAttendance: avgAttendance,
-        homeworkSubmissionPercentage: submissionPercentage,
+        homeworkSubmissionPercentage: submissionPercentage
       }
     });
   } catch (error) {
@@ -68,21 +72,32 @@ exports.getClassAnalytics = async (req, res) => {
 exports.getClassSubjects = async (req, res) => {
   try {
     const { classId } = req.params;
-    
-    const targetClass = await Class.findById(classId).populate("subjects", "name");
+
+    const targetClass = await prisma.class.findUnique({
+      where: { id: classId },
+      include: {
+        students: { select: { id: true } },
+        subjects: { select: { id: true, name: true } }
+      }
+    });
     if (!targetClass) return res.status(404).json({ success: false, message: "Class not found" });
 
-    const studentIds = targetClass.students;
-    const examMarks = await ExamMark.find({ studentId: { $in: studentIds } }).populate("subjectId", "name");
+    const studentIds = targetClass.students.map(s => s.id);
+    const examMarks = studentIds.length > 0
+      ? await prisma.examMark.findMany({
+          where: { studentId: { in: studentIds } },
+          include: { subject: { select: { id: true, name: true } } }
+        })
+      : [];
 
     const subjectData = {};
     examMarks.forEach(m => {
-      if (m.subjectId && m.marksObtained != null && !m.isAbsent) {
-        const subId = m.subjectId._id.toString();
+      if (m.subject && m.marksObtained != null && !m.isAbsent) {
+        const subId = m.subject.id;
         if (!subjectData[subId]) {
           subjectData[subId] = {
             id: subId,
-            name: m.subjectId.name,
+            name: m.subject.name,
             totalMarks: 0,
             count: 0
           };
@@ -113,27 +128,30 @@ exports.getEarlyWarnings = async (req, res) => {
     const { classId } = req.params;
     const { markThreshold = 40, attendanceThreshold = 75, homeworkThreshold = 50 } = req.query;
 
-    const targetClass = await Class.findById(classId).populate("students", "name studentId");
+    const targetClass = await prisma.class.findUnique({
+      where: { id: classId },
+      include: { students: { select: { id: true, name: true, studentId: true } } }
+    });
     if (!targetClass) return res.status(404).json({ success: false, message: "Class not found" });
 
-    const studentIds = targetClass.students.map(s => s._id);
+    const studentIds = targetClass.students.map(s => s.id);
 
     // Fetch data concurrently
     const [examMarks, attendanceRecs, homeworks, submissions] = await Promise.all([
-      ExamMark.find({ studentId: { $in: studentIds } }),
-      Attendance.find({ classId, studentId: { $in: studentIds } }),
-      Homework.find({ classId }),
-      HomeworkSubmission.find({ classId })
+      studentIds.length > 0 ? prisma.examMark.findMany({ where: { studentId: { in: studentIds } } }) : [],
+      studentIds.length > 0 ? prisma.attendance.findMany({ where: { classId, studentId: { in: studentIds } } }) : [],
+      prisma.homework.findMany({ where: { classId } }),
+      prisma.homeworkSubmission.findMany({ where: { classId } })
     ]);
 
     const warnings = [];
 
     targetClass.students.forEach(student => {
-      const sId = student._id.toString();
+      const sId = student.id;
       const flags = [];
 
       // Academic check
-      const sMarks = examMarks.filter(m => m.studentId.toString() === sId && m.marksObtained != null && !m.isAbsent);
+      const sMarks = examMarks.filter(m => m.studentId === sId && m.marksObtained != null && !m.isAbsent);
       if (sMarks.length > 0) {
         const avg = sMarks.reduce((acc, curr) => acc + curr.marksObtained, 0) / sMarks.length;
         if (avg < markThreshold) {
@@ -146,7 +164,7 @@ exports.getEarlyWarnings = async (req, res) => {
       }
 
       // Attendance check
-      const sAtt = attendanceRecs.filter(a => a.studentId.toString() === sId);
+      const sAtt = attendanceRecs.filter(a => a.studentId === sId);
       if (sAtt.length > 0) {
         const present = sAtt.filter(a => a.status === "present").length;
         const attPct = calculatePercentage(present, sAtt.length);
@@ -161,7 +179,7 @@ exports.getEarlyWarnings = async (req, res) => {
 
       // Homework check
       if (homeworks.length > 0) {
-        const sSubs = submissions.filter(s => s.studentId.toString() === sId).length;
+        const sSubs = submissions.filter(s => s.studentId === sId).length;
         const hwPct = calculatePercentage(sSubs, homeworks.length);
         if (hwPct < homeworkThreshold) {
           flags.push({
@@ -175,7 +193,7 @@ exports.getEarlyWarnings = async (req, res) => {
       if (flags.length > 0) {
         warnings.push({
           student: {
-            id: student._id,
+            id: student.id,
             name: student.name,
             identifier: student.studentId
           },
@@ -197,49 +215,60 @@ exports.getEarlyWarnings = async (req, res) => {
 exports.generateClassSummary = async (req, res) => {
   try {
     const { classId } = req.params;
-    
-    const targetClass = await Class.findById(classId).populate("students", "name").populate("subjects", "name");
+
+    const targetClass = await prisma.class.findUnique({
+      where: { id: classId },
+      include: {
+        students: { select: { id: true, name: true } },
+        subjects: { select: { id: true, name: true } }
+      }
+    });
     if (!targetClass) return res.status(404).json({ success: false, message: "Class not found" });
 
     // Cache check
     const cacheKey = `ai_class_summary_${classId}`;
     if (aiClassAnalysisCache.has(cacheKey)) {
       const cachedData = aiClassAnalysisCache.get(cacheKey);
-      if (Date.now() - cachedData.timestamp < 3600000) { // 1 hr cache
+      if (Date.now() - cachedData.timestamp < 3600000) {
         return res.json({ success: true, data: cachedData.result, cached: true });
       }
       aiClassAnalysisCache.delete(cacheKey);
     }
 
-    const studentIds = targetClass.students.map(s => s._id);
-    
+    const studentIds = targetClass.students.map(s => s.id);
+
     // Aggregate minimal stats
     const [examMarks, attendanceRecs, homeworks, submissions] = await Promise.all([
-      ExamMark.find({ studentId: { $in: studentIds } }).populate("subjectId", "name").lean(),
-      Attendance.find({ classId }).lean(),
-      Homework.find({ classId }).lean(),
-      HomeworkSubmission.find({ classId }).lean()
+      studentIds.length > 0
+        ? prisma.examMark.findMany({
+            where: { studentId: { in: studentIds } },
+            include: { subject: { select: { id: true, name: true } } }
+          })
+        : [],
+      prisma.attendance.findMany({ where: { classId } }),
+      prisma.homework.findMany({ where: { classId } }),
+      prisma.homeworkSubmission.findMany({ where: { classId } })
     ]);
 
     const validMarks = examMarks.filter(m => m.marksObtained != null && !m.isAbsent);
     const overallAvg = validMarks.length > 0 ? validMarks.reduce((a, b) => a + b.marksObtained, 0) / validMarks.length : 0;
-    
+
     const presentCount = attendanceRecs.filter(a => a.status === "present").length;
     const avgAttendance = calculatePercentage(presentCount, attendanceRecs.length);
-    
+
     const totalExpectedSubmissions = homeworks.length * studentIds.length;
     const submissionPercentage = calculatePercentage(submissions.length, totalExpectedSubmissions);
 
     const subjectAverages = {};
     validMarks.forEach(m => {
-      if (m.subjectId) {
-        const subName = m.subjectId.name;
+      if (m.subject) {
+        const subName = m.subject.name;
         if (!subjectAverages[subName]) subjectAverages[subName] = { total: 0, count: 0 };
         subjectAverages[subName].total += m.marksObtained;
         subjectAverages[subName].count++;
       }
     });
-    
+
     const formattedSubjects = Object.keys(subjectAverages).map(sub => ({
       subject: sub,
       average: Math.round((subjectAverages[sub].total / subjectAverages[sub].count) * 100) / 100
@@ -255,18 +284,16 @@ exports.generateClassSummary = async (req, res) => {
       generatedAt: new Date().toISOString()
     };
 
-    // System prompt override for Class
     const aiAnalysis = await openRouterService.analyzeClass(aiPayload);
-    
+
     aiClassAnalysisCache.set(cacheKey, { timestamp: Date.now(), result: aiAnalysis });
     res.json({ success: true, data: aiAnalysis });
-
   } catch (error) {
     console.error("AI Class Summary Error:", error);
-    if (error.message.includes("OpenRouter API key")) {
+    if (error.message && error.message.includes("OpenRouter API key")) {
       return res.status(503).json({ success: false, message: "AI Summary is unavailable." });
     }
-    if (error.message.includes("rate limit")) {
+    if (error.message && error.message.includes("rate limit")) {
       return res.status(429).json({ success: false, message: "AI Summary is busy. Try again." });
     }
     res.status(500).json({ success: false, message: "Failed to generate AI Class Summary" });
@@ -282,19 +309,27 @@ exports.compareClasses = async (req, res) => {
     if (!classIds) return res.status(400).json({ success: false, message: "classIds parameter is required" });
 
     const ids = classIds.split(",");
-    const classes = await Class.find({ _id: { $in: ids } }).populate("students");
+    const classes = await prisma.class.findMany({
+      where: { id: { in: ids } },
+      include: { students: { select: { id: true } } }
+    });
 
     const comparisonData = await Promise.all(classes.map(async (cls) => {
-      const studentIds = cls.students.map(s => s._id);
-      
-      const examMarks = await ExamMark.find({ studentId: { $in: studentIds } }).populate("subjectId", "name");
+      const studentIds = cls.students.map(s => s.id);
+
+      const examMarks = studentIds.length > 0
+        ? await prisma.examMark.findMany({
+            where: { studentId: { in: studentIds } },
+            include: { subject: { select: { id: true, name: true } } }
+          })
+        : [];
       const validMarks = examMarks.filter(m => m.marksObtained != null && !m.isAbsent);
       const overallAvg = validMarks.length > 0 ? validMarks.reduce((a, b) => a + b.marksObtained, 0) / validMarks.length : 0;
-      
+
       const subjectAverages = {};
       validMarks.forEach(m => {
-        if (m.subjectId) {
-          const subName = m.subjectId.name;
+        if (m.subject) {
+          const subName = m.subject.name;
           if (!subjectAverages[subName]) subjectAverages[subName] = { total: 0, count: 0 };
           subjectAverages[subName].total += m.marksObtained;
           subjectAverages[subName].count++;
@@ -305,16 +340,18 @@ exports.compareClasses = async (req, res) => {
         average: Math.round((subjectAverages[sub].total / subjectAverages[sub].count) * 100) / 100
       }));
 
-      const attendanceRecs = await Attendance.find({ classId: cls._id });
+      const attendanceRecs = await prisma.attendance.findMany({ where: { classId: cls.id } });
       const avgAttendance = calculatePercentage(attendanceRecs.filter(a => a.status === "present").length, attendanceRecs.length);
 
-      const homeworks = await Homework.find({ classId: cls._id });
+      const [homeworks, submissions] = await Promise.all([
+        prisma.homework.findMany({ where: { classId: cls.id } }),
+        prisma.homeworkSubmission.findMany({ where: { classId: cls.id } })
+      ]);
       const totalExpectedSubmissions = homeworks.length * studentIds.length;
-      const submissions = await HomeworkSubmission.find({ classId: cls._id });
       const submissionPercentage = calculatePercentage(submissions.length, totalExpectedSubmissions);
 
       return {
-        id: cls._id,
+        id: cls.id,
         name: `${cls.standard} ${cls.section}`,
         enrolled: studentIds.length,
         averageMarks: Math.round(overallAvg * 100) / 100,

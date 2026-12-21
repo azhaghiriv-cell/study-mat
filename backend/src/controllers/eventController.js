@@ -1,9 +1,4 @@
-const SchoolEvent = require("../models/SchoolEvent");
-const EventRegistration = require("../models/EventRegistration");
-const EventResult = require("../models/EventResult");
-const Class = require("../models/Class");
-const User = require("../models/User");
-const EventGallery = require("../models/EventGallery");
+const { prisma } = require("../config/prisma");
 const { cloudinary } = require("../middleware/uploadMiddleware");
 
 // ═══════════════════════════════════════════
@@ -21,13 +16,24 @@ const createEvent = async (req, res) => {
       return res.status(400).json({ success: false, message: "Title, category, topic, event date, venue, and registration deadline are required" });
     }
 
-    const event = await SchoolEvent.create({
-      title, category, topic, subtopic, description, posterUrl,
-      eventDate, startTime, endTime, venue, registrationDeadline,
-      eligibleClasses: eligibleClasses || [],
-      participantLimit: participantLimit || 0,
-      status: "draft",
-      createdBy: req.user._id,
+    const event = await prisma.schoolEvent.create({
+      data: {
+        title,
+        category,
+        topic,
+        subtopic: subtopic ?? "",
+        description: description ?? "",
+        posterUrl: posterUrl ?? "",
+        eventDate: new Date(eventDate),
+        startTime,
+        endTime,
+        venue,
+        registrationDeadline: new Date(registrationDeadline),
+        eligibleClasses: eligibleClasses || [],
+        participantLimit: participantLimit || 0,
+        status: "draft",
+        createdBy: req.user.id,
+      },
     });
 
     res.status(201).json({ success: true, message: "Event created as draft", data: event });
@@ -41,27 +47,37 @@ const createEvent = async (req, res) => {
 // @access  Private (Principal)
 const updateEvent = async (req, res) => {
   try {
-    const event = await SchoolEvent.findById(req.params.id);
+    const event = await prisma.schoolEvent.findUnique({ where: { id: req.params.id } });
     if (!event) return res.status(404).json({ success: false, message: "Event not found" });
     if (event.status === "cancelled") return res.status(400).json({ success: false, message: "Cannot edit a cancelled event" });
     if (event.status === "completed") return res.status(400).json({ success: false, message: "Cannot edit a completed event" });
 
     const allowedFields = ["title", "category", "topic", "subtopic", "description", "posterUrl", "eventDate", "startTime", "endTime", "venue", "registrationDeadline", "eligibleClasses", "participantLimit"];
-    allowedFields.forEach(field => {
-      if (req.body[field] !== undefined) event[field] = req.body[field];
+    const updateData = { updatedBy: req.user.id };
+    allowedFields.forEach((field) => {
+      if (req.body[field] !== undefined) {
+        if (field === "eventDate" || field === "registrationDeadline") {
+          updateData[field] = new Date(req.body[field]);
+        } else {
+          updateData[field] = req.body[field];
+        }
+      }
     });
-    event.updatedBy = req.user._id;
-    await event.save();
+
+    const updatedEvent = await prisma.schoolEvent.update({
+      where: { id: event.id },
+      data: updateData,
+    });
 
     // Emit socket event if published
-    if (event.status === "published") {
+    if (updatedEvent.status === "published") {
       try {
         const { getIo } = require("../utils/socket");
-        getIo().to("role:teacher").to("role:student").emit("event:updated", { eventId: event._id });
+        getIo().to("role:teacher").to("role:student").emit("event:updated", { eventId: updatedEvent.id });
       } catch (e) { /* socket not available in test */ }
     }
 
-    res.json({ success: true, message: "Event updated", data: event });
+    res.json({ success: true, message: "Event updated", data: updatedEvent });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -73,7 +89,7 @@ const updateEvent = async (req, res) => {
 const updateEventStatus = async (req, res) => {
   try {
     const { status } = req.body;
-    const event = await SchoolEvent.findById(req.params.id);
+    const event = await prisma.schoolEvent.findUnique({ where: { id: req.params.id } });
     if (!event) return res.status(404).json({ success: false, message: "Event not found" });
 
     const validTransitions = {
@@ -87,26 +103,32 @@ const updateEventStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: `Cannot change status from '${event.status}' to '${status}'` });
     }
 
-    event.status = status;
-    event.updatedBy = req.user._id;
-    if (status === "published") event.publishedAt = new Date();
-    if (status === "completed") event.completedAt = new Date();
-    if (status === "cancelled") event.cancelledAt = new Date();
-    await event.save();
+    const updateData = {
+      status,
+      updatedBy: req.user.id,
+    };
+    if (status === "published") updateData.publishedAt = new Date();
+    if (status === "completed") updateData.completedAt = new Date();
+    if (status === "cancelled") updateData.cancelledAt = new Date();
+
+    const updatedEvent = await prisma.schoolEvent.update({
+      where: { id: event.id },
+      data: updateData,
+    });
 
     // Emit socket event
     try {
       const { getIo } = require("../utils/socket");
       if (status === "published") {
-        getIo().to("role:teacher").to("role:student").emit("event:published", { eventId: event._id, title: event.title });
+        getIo().to("role:teacher").to("role:student").emit("event:published", { eventId: updatedEvent.id, title: updatedEvent.title });
       } else if (status === "cancelled") {
-        getIo().to("role:teacher").to("role:student").emit("event:cancelled", { eventId: event._id, title: event.title });
+        getIo().to("role:teacher").to("role:student").emit("event:cancelled", { eventId: updatedEvent.id, title: updatedEvent.title });
       } else if (status === "completed") {
-        getIo().to("role:teacher").to("role:student").emit("event:completed", { eventId: event._id, title: event.title });
+        getIo().to("role:teacher").to("role:student").emit("event:completed", { eventId: updatedEvent.id, title: updatedEvent.title });
       }
     } catch (e) { /* socket not available in test */ }
 
-    res.json({ success: true, message: `Event status changed to '${status}'`, data: event });
+    res.json({ success: true, message: `Event status changed to '${status}'`, data: updatedEvent });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -118,23 +140,29 @@ const updateEventStatus = async (req, res) => {
 const getAllEvents = async (req, res) => {
   try {
     const { status, category, search } = req.query;
-    const filter = {};
-    if (status) filter.status = status;
-    if (category) filter.category = category;
-    if (search) filter.title = { $regex: search, $options: "i" };
+    const where = {};
+    if (status) where.status = status;
+    if (category) where.category = category;
+    if (search) where.title = { contains: search, mode: "insensitive" };
 
-    const events = await SchoolEvent.find(filter).sort({ eventDate: -1 }).lean();
+    const events = await prisma.schoolEvent.findMany({
+      where,
+      orderBy: { eventDate: "desc" },
+    });
 
     // Attach participant counts
-    const eventIds = events.map(e => e._id);
-    const counts = await EventRegistration.aggregate([
-      { $match: { eventId: { $in: eventIds } } },
-      { $group: { _id: "$eventId", count: { $sum: 1 } } }
-    ]);
+    const eventIds = events.map((e) => e.id);
     const countMap = {};
-    counts.forEach(c => { countMap[c._id.toString()] = c.count; });
+    if (eventIds.length > 0) {
+      const counts = await prisma.eventRegistration.groupBy({
+        by: ["eventId"],
+        where: { eventId: { in: eventIds } },
+        _count: { _all: true },
+      });
+      counts.forEach((c) => { countMap[c.eventId] = c._count._all; });
+    }
 
-    const enriched = events.map(e => ({ ...e, participantCount: countMap[e._id.toString()] || 0 }));
+    const enriched = events.map((e) => ({ ...e, participantCount: countMap[e.id] || 0 }));
 
     res.json({ success: true, data: enriched });
   } catch (error) {
@@ -147,7 +175,7 @@ const getAllEvents = async (req, res) => {
 // @access  Private
 const getEventById = async (req, res) => {
   try {
-    const event = await SchoolEvent.findById(req.params.id).lean();
+    const event = await prisma.schoolEvent.findUnique({ where: { id: req.params.id } });
     if (!event) return res.status(404).json({ success: false, message: "Event not found" });
 
     // Non-principal users can only see published/completed events
@@ -155,21 +183,34 @@ const getEventById = async (req, res) => {
       return res.status(404).json({ success: false, message: "Event not found" });
     }
 
-    const participantCount = await EventRegistration.countDocuments({ eventId: event._id });
+    const participantCount = await prisma.eventRegistration.count({ where: { eventId: event.id } });
     event.participantCount = participantCount;
 
     // Check if the requesting student has registered
     if (req.user.role === "student") {
-      const reg = await EventRegistration.findOne({ eventId: event._id, studentId: req.user._id });
+      const reg = await prisma.eventRegistration.findUnique({
+        where: { eventId_studentId: { eventId: event.id, studentId: req.user.id } },
+      });
       event.isRegistered = !!reg;
     }
 
     // Include published results
-    const result = await EventResult.findOne({ eventId: event._id, resultStatus: "published" })
-      .populate("firstPlace", "name studentId")
-      .populate("secondPlace", "name studentId")
-      .populate("thirdPlace", "name studentId");
-    event.publishedResult = result || null;
+    const result = await prisma.eventResult.findFirst({
+      where: { eventId: event.id, resultStatus: "published" },
+      include: {
+        firstUser: { select: { id: true, name: true, studentId: true } },
+        secondUser: { select: { id: true, name: true, studentId: true } },
+        thirdUser: { select: { id: true, name: true, studentId: true } },
+      },
+    });
+    event.publishedResult = result
+      ? {
+          ...result,
+          firstPlace: result.firstUser || null,
+          secondPlace: result.secondUser || null,
+          thirdPlace: result.thirdUser || null,
+        }
+      : null;
 
     res.json({ success: true, data: event });
   } catch (error) {
@@ -187,54 +228,76 @@ const getEventById = async (req, res) => {
 const getPublishedEvents = async (req, res) => {
   try {
     const { category, search } = req.query;
-    const filter = { status: { $in: ["published", "completed"] } };
-    if (category) filter.category = category;
-    if (search) filter.title = { $regex: search, $options: "i" };
+    const where = { status: { in: ["published", "completed"] } };
+    if (category) where.category = category;
+    if (search) where.title = { contains: search, mode: "insensitive" };
 
-    const events = await SchoolEvent.find(filter).sort({ eventDate: -1 }).lean();
+    const events = await prisma.schoolEvent.findMany({
+      where,
+      orderBy: { eventDate: "desc" },
+    });
 
     // Filter by student eligibility
     let filteredEvents = events;
     if (req.user.role === "student") {
-      const studentClass = await Class.findOne({ students: req.user._id });
+      const studentClass = await prisma.class.findFirst({
+        where: { students: { some: { id: req.user.id } } },
+      });
       if (studentClass) {
-        filteredEvents = events.filter(e =>
+        filteredEvents = events.filter((e) =>
           !e.eligibleClasses || e.eligibleClasses.length === 0 || e.eligibleClasses.includes(studentClass.className)
         );
       } else {
-        filteredEvents = events.filter(e => !e.eligibleClasses || e.eligibleClasses.length === 0);
+        filteredEvents = events.filter((e) => !e.eligibleClasses || e.eligibleClasses.length === 0);
       }
     }
 
     // Attach participant counts
-    const eventIds = filteredEvents.map(e => e._id);
-    const counts = await EventRegistration.aggregate([
-      { $match: { eventId: { $in: eventIds } } },
-      { $group: { _id: "$eventId", count: { $sum: 1 } } }
-    ]);
+    const eventIds = filteredEvents.map((e) => e.id);
     const countMap = {};
-    counts.forEach(c => { countMap[c._id.toString()] = c.count; });
+    const regMap = {};
+    const resultMap = {};
 
-    // Check student registrations
-    let regMap = {};
-    if (req.user.role === "student") {
-      const regs = await EventRegistration.find({ eventId: { $in: eventIds }, studentId: req.user._id });
-      regs.forEach(r => { regMap[r.eventId.toString()] = true; });
+    if (eventIds.length > 0) {
+      const counts = await prisma.eventRegistration.groupBy({
+        by: ["eventId"],
+        where: { eventId: { in: eventIds } },
+        _count: { _all: true },
+      });
+      counts.forEach((c) => { countMap[c.eventId] = c._count._all; });
+
+      // Check student registrations
+      if (req.user.role === "student") {
+        const regs = await prisma.eventRegistration.findMany({
+          where: { eventId: { in: eventIds }, studentId: req.user.id },
+        });
+        regs.forEach((r) => { regMap[r.eventId] = true; });
+      }
+
+      // Attach published results
+      const results = await prisma.eventResult.findMany({
+        where: { eventId: { in: eventIds }, resultStatus: "published" },
+        include: {
+          firstUser: { select: { id: true, name: true, studentId: true } },
+          secondUser: { select: { id: true, name: true, studentId: true } },
+          thirdUser: { select: { id: true, name: true, studentId: true } },
+        },
+      });
+      results.forEach((r) => {
+        resultMap[r.eventId] = {
+          ...r,
+          firstPlace: r.firstUser || null,
+          secondPlace: r.secondUser || null,
+          thirdPlace: r.thirdUser || null,
+        };
+      });
     }
 
-    // Attach published results
-    const results = await EventResult.find({ eventId: { $in: eventIds }, resultStatus: "published" })
-      .populate("firstPlace", "name studentId")
-      .populate("secondPlace", "name studentId")
-      .populate("thirdPlace", "name studentId");
-    const resultMap = {};
-    results.forEach(r => { resultMap[r.eventId.toString()] = r; });
-
-    const enriched = filteredEvents.map(e => ({
+    const enriched = filteredEvents.map((e) => ({
       ...e,
-      participantCount: countMap[e._id.toString()] || 0,
-      isRegistered: regMap[e._id.toString()] || false,
-      publishedResult: resultMap[e._id.toString()] || null,
+      participantCount: countMap[e.id] || 0,
+      isRegistered: regMap[e.id] || false,
+      publishedResult: resultMap[e.id] || null,
     }));
 
     res.json({ success: true, data: enriched });
@@ -252,14 +315,16 @@ const getPublishedEvents = async (req, res) => {
 // @access  Private (Student)
 const joinEvent = async (req, res) => {
   try {
-    const event = await SchoolEvent.findById(req.params.id);
+    const event = await prisma.schoolEvent.findUnique({ where: { id: req.params.id } });
     if (!event) return res.status(404).json({ success: false, message: "Event not found" });
     if (event.status !== "published") return res.status(400).json({ success: false, message: "Cannot join this event — it is not open for registration" });
     if (new Date() > new Date(event.registrationDeadline)) return res.status(400).json({ success: false, message: "Registration deadline has passed" });
 
     // Check eligibility
     if (event.eligibleClasses && event.eligibleClasses.length > 0) {
-      const studentClass = await Class.findOne({ students: req.user._id });
+      const studentClass = await prisma.class.findFirst({
+        where: { students: { some: { id: req.user.id } } },
+      });
       if (!studentClass || !event.eligibleClasses.includes(studentClass.className)) {
         return res.status(403).json({ success: false, message: "You are not eligible for this event" });
       }
@@ -267,21 +332,25 @@ const joinEvent = async (req, res) => {
 
     // Check participant limit
     if (event.participantLimit > 0) {
-      const currentCount = await EventRegistration.countDocuments({ eventId: event._id });
+      const currentCount = await prisma.eventRegistration.count({ where: { eventId: event.id } });
       if (currentCount >= event.participantLimit) {
         return res.status(400).json({ success: false, message: "This event has reached its participant limit" });
       }
     }
 
     // Check duplicate
-    const existing = await EventRegistration.findOne({ eventId: event._id, studentId: req.user._id });
+    const existing = await prisma.eventRegistration.findUnique({
+      where: { eventId_studentId: { eventId: event.id, studentId: req.user.id } },
+    });
     if (existing) return res.status(400).json({ success: false, message: "You have already registered for this event" });
 
-    await EventRegistration.create({ eventId: event._id, studentId: req.user._id });
+    await prisma.eventRegistration.create({
+      data: { eventId: event.id, studentId: req.user.id },
+    });
 
     res.status(201).json({ success: true, message: "Successfully registered for the event" });
   } catch (error) {
-    if (error.code === 11000) return res.status(400).json({ success: false, message: "Already registered" });
+    if (error.code === "P2002") return res.status(400).json({ success: false, message: "Already registered" });
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -295,22 +364,30 @@ const joinEvent = async (req, res) => {
 // @access  Private (Teacher, Principal)
 const getEventParticipants = async (req, res) => {
   try {
-    const event = await SchoolEvent.findById(req.params.id);
+    const event = await prisma.schoolEvent.findUnique({ where: { id: req.params.id } });
     if (!event) return res.status(404).json({ success: false, message: "Event not found" });
 
-    const registrations = await EventRegistration.find({ eventId: event._id })
-      .populate("studentId", "name studentId email")
-      .sort({ registeredAt: 1 });
+    const registrations = await prisma.eventRegistration.findMany({
+      where: { eventId: event.id },
+      include: {
+        student: { select: { id: true, name: true, studentId: true, email: true } },
+      },
+      orderBy: { registeredAt: "asc" },
+    });
 
     // Enrich with class info
     const participants = await Promise.all(registrations.map(async (reg) => {
-      const studentClass = await Class.findOne({ students: reg.studentId._id });
+      const studentClass = await prisma.class.findFirst({
+        where: { students: { some: { id: reg.student.id } } },
+      });
       return {
-        _id: reg._id,
+        _id: reg.id,
+        id: reg.id,
         student: {
-          _id: reg.studentId._id,
-          name: reg.studentId.name,
-          studentId: reg.studentId.studentId,
+          _id: reg.student.id,
+          id: reg.student.id,
+          name: reg.student.name,
+          studentId: reg.student.studentId,
         },
         className: studentClass ? studentClass.className : "N/A",
         registeredAt: reg.registeredAt,
@@ -333,7 +410,7 @@ const getEventParticipants = async (req, res) => {
 const submitResults = async (req, res) => {
   try {
     const { firstPlace, secondPlace, thirdPlace } = req.body;
-    const event = await SchoolEvent.findById(req.params.id);
+    const event = await prisma.schoolEvent.findUnique({ where: { id: req.params.id } });
     if (!event) return res.status(404).json({ success: false, message: "Event not found" });
     if (event.status !== "completed") return res.status(400).json({ success: false, message: "Results can only be submitted for completed events" });
 
@@ -348,11 +425,13 @@ const submitResults = async (req, res) => {
     }
 
     for (const wId of winnerIds) {
-      const reg = await EventRegistration.findOne({ eventId: event._id, studentId: wId });
+      const reg = await prisma.eventRegistration.findUnique({
+        where: { eventId_studentId: { eventId: event.id, studentId: wId } },
+      });
       if (!reg) return res.status(400).json({ success: false, message: `Student ${wId} is not a registered participant` });
     }
 
-    const existing = await EventResult.findOne({ eventId: event._id });
+    const existing = await prisma.eventResult.findUnique({ where: { eventId: event.id } });
     if (existing && existing.resultStatus === "published") {
       return res.status(400).json({ success: false, message: "Results have already been published" });
     }
@@ -362,18 +441,14 @@ const submitResults = async (req, res) => {
       secondPlace: secondPlace || null,
       thirdPlace: thirdPlace || null,
       resultStatus: "submitted",
-      submittedBy: req.user._id,
+      submittedBy: req.user.id,
       submittedAt: new Date(),
       returnNote: "",
     };
 
-    let result;
-    if (existing) {
-      Object.assign(existing, resultData);
-      result = await existing.save();
-    } else {
-      result = await EventResult.create({ eventId: event._id, ...resultData });
-    }
+    const result = existing
+      ? await prisma.eventResult.update({ where: { eventId: event.id }, data: resultData })
+      : await prisma.eventResult.create({ data: { eventId: event.id, ...resultData } });
 
     res.json({ success: true, message: "Results submitted for approval", data: result });
   } catch (error) {
@@ -386,12 +461,16 @@ const submitResults = async (req, res) => {
 // @access  Private
 const getResults = async (req, res) => {
   try {
-    const result = await EventResult.findOne({ eventId: req.params.id })
-      .populate("firstPlace", "name studentId")
-      .populate("secondPlace", "name studentId")
-      .populate("thirdPlace", "name studentId")
-      .populate("submittedBy", "name")
-      .populate("approvedBy", "name");
+    const result = await prisma.eventResult.findUnique({
+      where: { eventId: req.params.id },
+      include: {
+        firstUser: { select: { id: true, name: true, studentId: true } },
+        secondUser: { select: { id: true, name: true, studentId: true } },
+        thirdUser: { select: { id: true, name: true, studentId: true } },
+        submitter: { select: { id: true, name: true } },
+        approver: { select: { id: true, name: true } },
+      },
+    });
 
     if (!result) return res.json({ success: true, data: null });
 
@@ -405,7 +484,16 @@ const getResults = async (req, res) => {
       return res.json({ success: true, data: null });
     }
 
-    res.json({ success: true, data: result });
+    const formatted = {
+      ...result,
+      firstPlace: result.firstUser || null,
+      secondPlace: result.secondUser || null,
+      thirdPlace: result.thirdUser || null,
+      submittedBy: result.submitter || null,
+      approvedBy: result.approver || null,
+    };
+
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -417,28 +505,33 @@ const getResults = async (req, res) => {
 const reviewResults = async (req, res) => {
   try {
     const { action, returnNote, firstPlace, secondPlace, thirdPlace } = req.body;
-    const result = await EventResult.findOne({ eventId: req.params.id });
+    const result = await prisma.eventResult.findUnique({ where: { eventId: req.params.id } });
     if (!result) return res.status(404).json({ success: false, message: "No results found for this event" });
 
     if (action === "return") {
       if (!["submitted"].includes(result.resultStatus)) {
         return res.status(400).json({ success: false, message: "Can only return submitted results" });
       }
-      result.resultStatus = "returned";
-      result.returnNote = returnNote || "";
-      await result.save();
-      return res.json({ success: true, message: "Results returned to teacher", data: result });
+      const updated = await prisma.eventResult.update({
+        where: { id: result.id },
+        data: { resultStatus: "returned", returnNote: returnNote || "" },
+      });
+      return res.json({ success: true, message: "Results returned to teacher", data: updated });
     }
 
     if (action === "approve") {
       if (!["submitted"].includes(result.resultStatus)) {
         return res.status(400).json({ success: false, message: "Can only approve submitted results" });
       }
-      result.resultStatus = "approved";
-      result.approvedBy = req.user._id;
-      result.approvedAt = new Date();
-      await result.save();
-      return res.json({ success: true, message: "Results approved", data: result });
+      const updated = await prisma.eventResult.update({
+        where: { id: result.id },
+        data: {
+          resultStatus: "approved",
+          approvedBy: req.user.id,
+          approvedAt: new Date(),
+        },
+      });
+      return res.json({ success: true, message: "Results approved", data: updated });
     }
 
     if (action === "publish") {
@@ -447,30 +540,37 @@ const reviewResults = async (req, res) => {
       }
 
       // Allow principal to override winners on publish
-      if (firstPlace !== undefined) result.firstPlace = firstPlace || null;
-      if (secondPlace !== undefined) result.secondPlace = secondPlace || null;
-      if (thirdPlace !== undefined) result.thirdPlace = thirdPlace || null;
+      const newFirst = firstPlace !== undefined ? (firstPlace || null) : result.firstPlace;
+      const newSecond = secondPlace !== undefined ? (secondPlace || null) : result.secondPlace;
+      const newThird = thirdPlace !== undefined ? (thirdPlace || null) : result.thirdPlace;
 
       // Validate no duplicate positions
-      const winnerIds = [result.firstPlace, result.secondPlace, result.thirdPlace].filter(Boolean).map(String);
+      const winnerIds = [newFirst, newSecond, newThird].filter(Boolean).map(String);
       if (new Set(winnerIds).size !== winnerIds.length) {
         return res.status(400).json({ success: false, message: "Same student cannot occupy multiple positions" });
       }
 
-      result.resultStatus = "published";
-      result.approvedBy = req.user._id;
-      result.approvedAt = new Date();
-      result.publishedAt = new Date();
-      await result.save();
+      const updated = await prisma.eventResult.update({
+        where: { id: result.id },
+        data: {
+          firstPlace: newFirst,
+          secondPlace: newSecond,
+          thirdPlace: newThird,
+          resultStatus: "published",
+          approvedBy: req.user.id,
+          approvedAt: new Date(),
+          publishedAt: new Date(),
+        },
+      });
 
       // Notify participants
       try {
         const { getIo } = require("../utils/socket");
-        const event = await SchoolEvent.findById(req.params.id);
+        const event = await prisma.schoolEvent.findUnique({ where: { id: req.params.id } });
         getIo().to("role:teacher").to("role:student").emit("event:results_published", { eventId: req.params.id, title: event?.title });
       } catch (e) { /* socket not in test */ }
 
-      return res.json({ success: true, message: "Results published", data: result });
+      return res.json({ success: true, message: "Results published", data: updated });
     }
 
     return res.status(400).json({ success: false, message: "Invalid action. Use 'approve', 'return', or 'publish'" });
@@ -484,20 +584,24 @@ const reviewResults = async (req, res) => {
 // @access  Private (Principal)
 const getPendingResults = async (req, res) => {
   try {
-    const results = await EventResult.find({ resultStatus: { $in: ["submitted", "approved"] } })
-      .populate("firstPlace", "name studentId")
-      .populate("secondPlace", "name studentId")
-      .populate("thirdPlace", "name studentId")
-      .populate("submittedBy", "name");
+    const results = await prisma.eventResult.findMany({
+      where: { resultStatus: { in: ["submitted", "approved"] } },
+      include: {
+        firstUser: { select: { id: true, name: true, studentId: true } },
+        secondUser: { select: { id: true, name: true, studentId: true } },
+        thirdUser: { select: { id: true, name: true, studentId: true } },
+        submitter: { select: { id: true, name: true } },
+        event: true,
+      },
+    });
 
-    const eventIds = results.map(r => r.eventId);
-    const events = await SchoolEvent.find({ _id: { $in: eventIds } }).lean();
-    const eventMap = {};
-    events.forEach(e => { eventMap[e._id.toString()] = e; });
-
-    const enriched = results.map(r => ({
-      ...r.toObject(),
-      event: eventMap[r.eventId.toString()] || null,
+    const enriched = results.map((r) => ({
+      ...r,
+      firstPlace: r.firstUser || null,
+      secondPlace: r.secondUser || null,
+      thirdPlace: r.thirdUser || null,
+      submittedBy: r.submitter || null,
+      event: r.event || null,
     }));
 
     res.json({ success: true, data: enriched });
@@ -518,13 +622,15 @@ const uploadEventPhoto = async (req, res) => {
     if (!req.file) {
       return res.status(400).json({ success: false, message: "Please upload an image" });
     }
-    
-    const photo = await EventGallery.create({
-      imageUrl: req.file.path,
-      description: req.body.description || "",
-      createdBy: req.user._id,
+
+    const photo = await prisma.eventGallery.create({
+      data: {
+        imageUrl: req.file.path,
+        description: req.body.description || "",
+        createdBy: req.user.id,
+      },
     });
-    
+
     res.status(201).json({ success: true, message: "Photo added to gallery", data: photo });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -536,18 +642,18 @@ const uploadEventPhoto = async (req, res) => {
 // @access  Private (Principal)
 const deleteEventPhoto = async (req, res) => {
   try {
-    const photo = await EventGallery.findById(req.params.id);
+    const photo = await prisma.eventGallery.findUnique({ where: { id: req.params.id } });
     if (!photo) {
       return res.status(404).json({ success: false, message: "Photo not found" });
     }
-    
+
     // Extract public id from Cloudinary URL and delete it
     // Example url: https://res.cloudinary.com/demo/image/upload/v1312461204/sample.jpg
-    const urlParts = photo.imageUrl.split('/');
+    const urlParts = photo.imageUrl.split("/");
     const publicIdWithExtension = urlParts[urlParts.length - 1];
-    const publicId = publicIdWithExtension.split('.')[0];
+    const publicId = publicIdWithExtension.split(".")[0];
     const folder = urlParts[urlParts.length - 2];
-    
+
     // delete from cloudinary
     if (folder && publicId) {
       try {
@@ -556,8 +662,8 @@ const deleteEventPhoto = async (req, res) => {
         console.error("Cloudinary delete error:", err);
       }
     }
-    
-    await EventGallery.findByIdAndDelete(req.params.id);
+
+    await prisma.eventGallery.delete({ where: { id: req.params.id } });
     res.json({ success: true, message: "Photo deleted" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -569,7 +675,7 @@ const deleteEventPhoto = async (req, res) => {
 // @access  Private
 const getAllEventPhotos = async (req, res) => {
   try {
-    const photos = await EventGallery.find().sort({ createdAt: -1 });
+    const photos = await prisma.eventGallery.findMany({ orderBy: { createdAt: "desc" } });
     res.json({ success: true, data: photos });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

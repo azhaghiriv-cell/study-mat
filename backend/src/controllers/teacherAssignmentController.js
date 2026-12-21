@@ -1,8 +1,4 @@
-const TeacherAssignment = require("../models/TeacherAssignment");
-const Standard = require("../models/Standard");
-const Section = require("../models/Section");
-const User = require("../models/User");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 const { createNotification } = require("../services/notificationService");
 
 exports.assignTeacher = async (req, res) => {
@@ -13,92 +9,103 @@ exports.assignTeacher = async (req, res) => {
       return res.status(400).json({ success: false, message: "Missing required fields" });
     }
 
-    const teacher = await User.findById(teacherId);
+    const teacher = await prisma.user.findUnique({ where: { id: teacherId } });
     if (!teacher || teacher.role !== "teacher" || teacher.status !== "active") {
       return res.status(400).json({ success: false, message: "Invalid or unapproved teacher" });
     }
 
-    const standard = await Standard.findById(standardId);
-    const section = await Section.findOne({ _id: sectionId, standardId });
+    const standard = await prisma.standard.findUnique({ where: { id: standardId } });
+    const section = await prisma.section.findFirst({ where: { id: sectionId, standardId } });
 
     if (!standard || !section) {
       return res.status(400).json({ success: false, message: "Invalid standard or section" });
     }
 
     if (isClassTeacher) {
-      const existingClassTeacher = await TeacherAssignment.findOne({ standardId, sectionId, isClassTeacher: true });
-      if (existingClassTeacher && existingClassTeacher.teacherId.toString() !== teacherId) {
-        return res.status(400).json({ 
-          success: false, 
-          message: `${standard.name} - ${section.name} already has a Class Teacher. Please remove or reassign the existing Class Teacher first.` 
+      const existingClassTeacher = await prisma.teacherAssignment.findFirst({
+        where: { standardId, sectionId, isClassTeacher: true },
+      });
+      if (existingClassTeacher && existingClassTeacher.teacherId !== teacherId) {
+        return res.status(400).json({
+          success: false,
+          message: `${standard.name} - ${section.name} already has a Class Teacher. Please remove or reassign the existing Class Teacher first.`,
         });
       }
     }
 
     // Check if assignment already exists
-    const exists = await TeacherAssignment.findOne({ teacherId, standardId, sectionId });
+    const exists = await prisma.teacherAssignment.findFirst({
+      where: { teacherId, standardId, sectionId },
+    });
     if (exists) {
       return res.status(400).json({ success: false, message: "Teacher is already assigned to this standard and section" });
     }
 
     let subjectName = "";
     if (subjectId) {
-      const Subject = require("../models/Subject");
-      const subjectDoc = await Subject.findById(subjectId);
+      const subjectDoc = await prisma.subject.findUnique({ where: { id: subjectId } });
       if (subjectDoc) {
         subjectName = subjectDoc.name;
       }
     }
 
-    const assignment = await TeacherAssignment.create({
-      teacherId,
-      standardId,
-      sectionId,
-      subject: subjectName,
-      subjectId,
-      isClassTeacher: Boolean(isClassTeacher),
-      assignedBy: req.user._id
+    const assignment = await prisma.teacherAssignment.create({
+      data: {
+        teacherId,
+        standardId,
+        sectionId,
+        subject: subjectName,
+        subjectId: subjectId || null,
+        isClassTeacher: Boolean(isClassTeacher),
+        assignedBy: req.user.id,
+      },
     });
 
     // Sync with existing Class model for backwards compatibility
     const className = `${standard.name} - ${section.name}`;
-    let existingClass = await Class.findOne({ standardId, sectionId });
+    let existingClass = await prisma.class.findFirst({
+      where: { standardId, sectionId },
+      include: { subjects: { select: { id: true } } },
+    });
     if (!existingClass) {
-      existingClass = await Class.findOne({ className });
-    }
-    if (!existingClass) {
-      existingClass = await Class.create({
-        standard: standard.name,
-        standardId,
-        section: section.name,
-        sectionId,
-        className,
-        teacherId,
-        status: "active",
-        subjects: []
+      existingClass = await prisma.class.findFirst({
+        where: { className },
+        include: { subjects: { select: { id: true } } },
       });
-    } else {
-      existingClass.standardId = standardId;
-      existingClass.sectionId = sectionId;
-      if (isClassTeacher) {
-        existingClass.teacherId = teacherId;
-      }
-      await existingClass.save();
     }
 
-    if (subjectId) {
-      if (!existingClass.subjects.includes(subjectId)) {
-        existingClass.subjects.push(subjectId);
-        await existingClass.save();
-      }
+    if (!existingClass) {
+      await prisma.class.create({
+        data: {
+          standard: standard.name,
+          standardId,
+          section: section.name,
+          sectionId,
+          className,
+          teacherId,
+          status: "active",
+          ...(subjectId ? { subjects: { connect: { id: subjectId } } } : {}),
+        },
+      });
+    } else {
+      const shouldConnectSubject = subjectId && !existingClass.subjects.some((s) => s.id === subjectId);
+      await prisma.class.update({
+        where: { id: existingClass.id },
+        data: {
+          standardId,
+          sectionId,
+          ...(isClassTeacher ? { teacherId } : {}),
+          ...(shouldConnectSubject ? { subjects: { connect: { id: subjectId } } } : {}),
+        },
+      });
     }
 
     await createNotification({
       recipientId: teacherId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "class_assigned",
       title: "Class Assigned",
-      message: `You have been assigned to ${className} for subject: ${subjectName || "General"}`
+      message: `You have been assigned to ${className} for subject: ${subjectName || "General"}`,
     });
 
     res.status(201).json({ success: true, message: "Teacher assigned successfully", data: assignment });
@@ -109,12 +116,25 @@ exports.assignTeacher = async (req, res) => {
 
 exports.getAssignments = async (req, res) => {
   try {
-    const assignments = await TeacherAssignment.find()
-      .populate("teacherId", "name email")
-      .populate("standardId", "name")
-      .populate("sectionId", "name")
-      .populate("subjectId", "name")
-      .populate("assignedBy", "name");
+    const rawAssignments = await prisma.teacherAssignment.findMany({
+      include: {
+        teacher: { select: { id: true, name: true, email: true } },
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+        subjectRef: { select: { id: true, name: true } },
+        assigner: { select: { id: true, name: true } },
+      },
+    });
+
+    const assignments = rawAssignments.map(({ teacher, standard, section, subjectRef, assigner, ...a }) => ({
+      ...a,
+      teacherId: teacher || a.teacherId,
+      standardId: standard || a.standardId,
+      sectionId: section || a.sectionId,
+      subjectId: subjectRef || a.subjectId,
+      assignedBy: assigner || a.assignedBy,
+    }));
+
     res.json({ success: true, data: assignments });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -124,10 +144,22 @@ exports.getAssignments = async (req, res) => {
 exports.getTeacherAssignments = async (req, res) => {
   try {
     const teacherId = req.params.teacherId;
-    const assignments = await TeacherAssignment.find({ teacherId })
-      .populate("standardId", "name")
-      .populate("sectionId", "name")
-      .populate("subjectId", "name");
+    const rawAssignments = await prisma.teacherAssignment.findMany({
+      where: { teacherId },
+      include: {
+        standard: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+        subjectRef: { select: { id: true, name: true } },
+      },
+    });
+
+    const assignments = rawAssignments.map(({ standard, section, subjectRef, ...a }) => ({
+      ...a,
+      standardId: standard || a.standardId,
+      sectionId: section || a.sectionId,
+      subjectId: subjectRef || a.subjectId,
+    }));
+
     res.json({ success: true, data: assignments });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -136,29 +168,30 @@ exports.getTeacherAssignments = async (req, res) => {
 
 exports.removeAssignment = async (req, res) => {
   try {
-    const assignment = await TeacherAssignment.findById(req.params.id)
-      .populate("standardId")
-      .populate("sectionId");
-      
+    const assignment = await prisma.teacherAssignment.findUnique({
+      where: { id: req.params.id },
+      include: { standard: true, section: true },
+    });
+
     if (!assignment) return res.status(404).json({ success: false, message: "Assignment not found" });
 
-    const className = `${assignment.standardId.name} - ${assignment.sectionId.name}`;
-    
+    const className = `${assignment.standard.name} - ${assignment.section.name}`;
+
     if (assignment.isClassTeacher) {
-      await Class.findOneAndUpdate(
-        { className, teacherId: assignment.teacherId },
-        { $unset: { teacherId: 1 } }
-      );
+      await prisma.class.updateMany({
+        where: { className, teacherId: assignment.teacherId },
+        data: { teacherId: null },
+      });
     }
 
-    await TeacherAssignment.findByIdAndDelete(req.params.id);
+    await prisma.teacherAssignment.delete({ where: { id: req.params.id } });
 
     await createNotification({
       recipientId: assignment.teacherId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "class_removed",
       title: "Class Removed",
-      message: `You have been removed from ${className}`
+      message: `You have been removed from ${className}`,
     });
 
     res.json({ success: true, message: "Assignment removed" });
@@ -176,105 +209,120 @@ exports.updateAssignment = async (req, res) => {
       return res.status(400).json({ success: false, message: "Missing required fields" });
     }
 
-    const assignment = await TeacherAssignment.findById(assignmentId);
+    const assignment = await prisma.teacherAssignment.findUnique({
+      where: { id: assignmentId },
+      include: { standard: true, section: true },
+    });
     if (!assignment) {
       return res.status(404).json({ success: false, message: "Assignment not found" });
     }
 
-    const standard = await Standard.findById(standardId);
-    const section = await Section.findOne({ _id: sectionId, standardId });
+    const standard = await prisma.standard.findUnique({ where: { id: standardId } });
+    const section = await prisma.section.findFirst({ where: { id: sectionId, standardId } });
     if (!standard || !section) {
       return res.status(400).json({ success: false, message: "Invalid standard or section" });
     }
 
     if (isClassTeacher) {
-      const existingClassTeacher = await TeacherAssignment.findOne({ 
-        standardId, 
-        sectionId, 
-        isClassTeacher: true,
-        _id: { $ne: assignmentId }
+      const existingClassTeacher = await prisma.teacherAssignment.findFirst({
+        where: {
+          standardId,
+          sectionId,
+          isClassTeacher: true,
+          id: { not: assignmentId },
+        },
       });
-      if (existingClassTeacher && existingClassTeacher.teacherId.toString() !== teacherId) {
-        return res.status(400).json({ 
-          success: false, 
-          message: `${standard.name} - ${section.name} already has a Class Teacher.` 
+      if (existingClassTeacher && existingClassTeacher.teacherId !== teacherId) {
+        return res.status(400).json({
+          success: false,
+          message: `${standard.name} - ${section.name} already has a Class Teacher.`,
         });
       }
     }
 
-    const exists = await TeacherAssignment.findOne({ 
-      teacherId, 
-      standardId, 
-      sectionId,
-      _id: { $ne: assignmentId }
+    const exists = await prisma.teacherAssignment.findFirst({
+      where: {
+        teacherId,
+        standardId,
+        sectionId,
+        id: { not: assignmentId },
+      },
     });
     if (exists) {
       return res.status(400).json({ success: false, message: "Teacher is already assigned to this class." });
     }
 
     // Cleanup old class logic if standard/section changed
-    const oldClassName = `${(await Standard.findById(assignment.standardId)).name} - ${(await Section.findById(assignment.sectionId)).name}`;
+    const oldClassName = `${assignment.standard.name} - ${assignment.section.name}`;
     if (assignment.isClassTeacher) {
-       await Class.findOneAndUpdate(
-         { className: oldClassName, teacherId: assignment.teacherId },
-         { $unset: { teacherId: 1 } }
-       );
+      await prisma.class.updateMany({
+        where: { className: oldClassName, teacherId: assignment.teacherId },
+        data: { teacherId: null },
+      });
     }
 
     let subjectName = "";
     if (subjectId) {
-      const Subject = require("../models/Subject");
-      const subjectDoc = await Subject.findById(subjectId);
+      const subjectDoc = await prisma.subject.findUnique({ where: { id: subjectId } });
       if (subjectDoc) {
         subjectName = subjectDoc.name;
       }
     }
 
     // Update assignment
-    assignment.teacherId = teacherId;
-    assignment.standardId = standardId;
-    assignment.sectionId = sectionId;
-    assignment.subject = subjectName;
-    assignment.subjectId = subjectId;
-    assignment.isClassTeacher = Boolean(isClassTeacher);
-    await assignment.save();
+    const updatedAssignment = await prisma.teacherAssignment.update({
+      where: { id: assignmentId },
+      data: {
+        teacherId,
+        standardId,
+        sectionId,
+        subject: subjectName,
+        subjectId: subjectId || null,
+        isClassTeacher: Boolean(isClassTeacher),
+      },
+    });
 
     // Sync with existing Class model for backwards compatibility
     const className = `${standard.name} - ${section.name}`;
-    let existingClass = await Class.findOne({ standardId, sectionId });
+    let existingClass = await prisma.class.findFirst({
+      where: { standardId, sectionId },
+      include: { subjects: { select: { id: true } } },
+    });
     if (!existingClass) {
-      existingClass = await Class.findOne({ className });
+      existingClass = await prisma.class.findFirst({
+        where: { className },
+        include: { subjects: { select: { id: true } } },
+      });
     }
+
     if (!existingClass) {
-      existingClass = await Class.create({
-        standard: standard.name,
-        standardId,
-        section: section.name,
-        sectionId,
-        className,
-        teacherId,
-        status: "active",
-        subjects: []
+      await prisma.class.create({
+        data: {
+          standard: standard.name,
+          standardId,
+          section: section.name,
+          sectionId,
+          className,
+          teacherId,
+          status: "active",
+          ...(subjectId ? { subjects: { connect: { id: subjectId } } } : {}),
+        },
       });
     } else {
-      existingClass.standardId = standardId;
-      existingClass.sectionId = sectionId;
-      if (isClassTeacher) {
-        existingClass.teacherId = teacherId;
-      }
-      await existingClass.save();
+      const shouldConnectSubject = subjectId && !existingClass.subjects.some((s) => s.id === subjectId);
+      await prisma.class.update({
+        where: { id: existingClass.id },
+        data: {
+          standardId,
+          sectionId,
+          ...(isClassTeacher ? { teacherId } : {}),
+          ...(shouldConnectSubject ? { subjects: { connect: { id: subjectId } } } : {}),
+        },
+      });
     }
 
-    if (subjectId) {
-      if (!existingClass.subjects.includes(subjectId)) {
-        existingClass.subjects.push(subjectId);
-        await existingClass.save();
-      }
-    }
-
-    res.json({ success: true, message: "Assignment updated successfully", data: assignment });
+    res.json({ success: true, message: "Assignment updated successfully", data: updatedAssignment });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-

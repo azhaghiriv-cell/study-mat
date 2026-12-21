@@ -3,13 +3,13 @@ importScripts('https://www.gstatic.com/firebasejs/8.10.1/firebase-messaging.js')
 
 // "Default" Firebase configuration (prevents errors)
 const firebaseConfig = {
-  apiKey: "AIzaSyDzHMnsecGQ-x0waHrqjV4g0hjreoWx_LY",
-  authDomain: "homework-8991e.firebaseapp.com",
-  projectId: "homework-8991e",
-  storageBucket: "homework-8991e.firebasestorage.app",
-  messagingSenderId: "766063201557",
-  appId: "1:766063201557:web:97f73a209d53ce1a71ad1c",
-  measurementId: "G-T5YL6HGR69"
+  apiKey: "AIzaSyBHXGfH1KjcDTnra13SzoDHL8KaCyDLKTo",
+  authDomain: "studymat-32cb5.firebaseapp.com",
+  projectId: "studymat-32cb5",
+  storageBucket: "studymat-32cb5.firebasestorage.app",
+  messagingSenderId: "118304291168",
+  appId: "1:118304291168:web:aaa52a60e2f016c8ab0605",
+  measurementId: "G-WMZ3GTF2LG"
 };
 
 firebase.initializeApp(firebaseConfig);

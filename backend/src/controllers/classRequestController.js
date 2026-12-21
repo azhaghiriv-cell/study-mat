@@ -1,8 +1,5 @@
-const ClassJoinRequest = require("../models/ClassJoinRequest");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 const { createNotification } = require("../services/notificationService");
-
-const User = require("../models/User");
 
 // @desc    Create a join request
 // @route   POST /api/class-requests
@@ -10,9 +7,12 @@ const User = require("../models/User");
 const createRequest = async (req, res) => {
   try {
     const { classId } = req.body;
-    const studentId = req.user._id;
+    const studentId = req.user.id;
 
-    const classData = await Class.findById(classId);
+    const classData = await prisma.class.findUnique({
+      where: { id: classId },
+      include: { students: { select: { id: true } } },
+    });
     if (!classData) {
       return res.status(404).json({ success: false, message: "Class not found" });
     }
@@ -21,11 +21,13 @@ const createRequest = async (req, res) => {
       return res.status(400).json({ success: false, message: "Class is not active" });
     }
 
-    if (classData.students.includes(studentId)) {
+    if (classData.students.some((s) => s.id === studentId)) {
       return res.status(400).json({ success: false, message: "You are already a member of this class" });
     }
 
-    const existingRequest = await ClassJoinRequest.findOne({ studentId, classId });
+    const existingRequest = await prisma.classJoinRequest.findFirst({
+      where: { studentId, classId },
+    });
     if (existingRequest) {
       if (existingRequest.status === "pending") {
         return res.status(400).json({ success: false, message: "You already have a pending request for this class" });
@@ -36,19 +38,25 @@ const createRequest = async (req, res) => {
     }
 
     // Optional: Prevent requesting if they are already in another class or have a pending request
-    const anyPending = await ClassJoinRequest.findOne({ studentId, status: "pending" });
+    const anyPending = await prisma.classJoinRequest.findFirst({
+      where: { studentId, status: "pending" },
+    });
     if (anyPending) {
       return res.status(400).json({ success: false, message: "You already have a pending request for a class" });
     }
-    const anyApproved = await Class.findOne({ students: studentId });
+    const anyApproved = await prisma.class.findFirst({
+      where: { students: { some: { id: studentId } } },
+    });
     if (anyApproved) {
       return res.status(400).json({ success: false, message: "You are already a member of a class" });
     }
 
-    const newRequest = await ClassJoinRequest.create({
-      studentId,
-      classId,
-      status: "pending",
+    const newRequest = await prisma.classJoinRequest.create({
+      data: {
+        studentId,
+        classId,
+        status: "pending",
+      },
     });
 
     res.status(201).json({ success: true, message: "Join request sent", data: newRequest });
@@ -59,8 +67,8 @@ const createRequest = async (req, res) => {
       type: "class_join_request",
       title: "New Join Request",
       message: `${req.user.name} wants to join ${classData.className}.`,
-      relatedId: newRequest._id,
-      relatedModel: "ClassJoinRequest"
+      relatedId: newRequest.id,
+      relatedModel: "ClassJoinRequest",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -72,12 +80,25 @@ const createRequest = async (req, res) => {
 // @access  Private (Teacher only)
 const getMyClassRequests = async (req, res) => {
   try {
-    const teacherClasses = await Class.find({ teacherId: req.user._id }).select("_id");
-    const classIds = teacherClasses.map((c) => c._id);
+    const teacherClasses = await prisma.class.findMany({
+      where: { teacherId: req.user.id },
+      select: { id: true },
+    });
+    const classIds = teacherClasses.map((c) => c.id);
 
-    const requests = await ClassJoinRequest.find({ classId: { $in: classIds }, status: "pending" })
-      .populate("studentId", "name email")
-      .populate("classId", "className standard section");
+    const rawRequests = await prisma.classJoinRequest.findMany({
+      where: { classId: { in: classIds }, status: "pending" },
+      include: {
+        student: { select: { id: true, name: true, email: true } },
+        class: { select: { id: true, className: true, standard: true, section: true } },
+      },
+    });
+
+    const requests = rawRequests.map(({ student, class: cls, ...r }) => ({
+      ...r,
+      studentId: student || r.studentId,
+      classId: cls || r.classId,
+    }));
 
     res.json({ success: true, data: requests });
   } catch (error) {
@@ -90,13 +111,20 @@ const getMyClassRequests = async (req, res) => {
 // @access  Private (Teacher only)
 const approveRequest = async (req, res) => {
   try {
-    const request = await ClassJoinRequest.findById(req.params.requestId).populate("classId");
-    
+    const request = await prisma.classJoinRequest.findUnique({
+      where: { id: req.params.requestId },
+      include: {
+        class: {
+          include: { students: { select: { id: true } } },
+        },
+      },
+    });
+
     if (!request) {
       return res.status(404).json({ success: false, message: "Request not found" });
     }
 
-    if (request.classId.teacherId.toString() !== req.user._id.toString()) {
+    if (!request.class.teacherId || request.class.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
@@ -104,27 +132,36 @@ const approveRequest = async (req, res) => {
       return res.status(400).json({ success: false, message: "Request is already processed" });
     }
 
-    request.status = "approved";
-    request.reviewedAt = Date.now();
-    request.reviewedBy = req.user._id;
-    await request.save();
+    const updatedRequest = await prisma.classJoinRequest.update({
+      where: { id: request.id },
+      data: {
+        status: "approved",
+        reviewedAt: new Date(),
+        reviewedBy: req.user.id,
+      },
+    });
 
-    const classData = await Class.findById(request.classId._id);
-    if (!classData.students.includes(request.studentId)) {
-      classData.students.push(request.studentId);
-      await classData.save();
+    if (!request.class.students.some((s) => s.id === request.studentId)) {
+      await prisma.class.update({
+        where: { id: request.classId },
+        data: {
+          students: {
+            connect: { id: request.studentId },
+          },
+        },
+      });
     }
 
-    res.json({ success: true, message: "Request approved", data: request });
+    res.json({ success: true, message: "Request approved", data: updatedRequest });
 
     createNotification({
       recipientId: request.studentId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "class_join_approved",
       title: "Class Request Approved",
-      message: `You have been added to ${classData.className}.`,
-      relatedId: request.classId._id,
-      relatedModel: "Class"
+      message: `You have been added to ${request.class.className}.`,
+      relatedId: request.classId,
+      relatedModel: "Class",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -136,13 +173,16 @@ const approveRequest = async (req, res) => {
 // @access  Private (Teacher only)
 const rejectRequest = async (req, res) => {
   try {
-    const request = await ClassJoinRequest.findById(req.params.requestId).populate("classId");
-    
+    const request = await prisma.classJoinRequest.findUnique({
+      where: { id: req.params.requestId },
+      include: { class: true },
+    });
+
     if (!request) {
       return res.status(404).json({ success: false, message: "Request not found" });
     }
 
-    if (request.classId.teacherId.toString() !== req.user._id.toString()) {
+    if (!request.class.teacherId || request.class.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
@@ -150,21 +190,25 @@ const rejectRequest = async (req, res) => {
       return res.status(400).json({ success: false, message: "Request is already processed" });
     }
 
-    request.status = "rejected";
-    request.reviewedAt = Date.now();
-    request.reviewedBy = req.user._id;
-    await request.save();
+    const updatedRequest = await prisma.classJoinRequest.update({
+      where: { id: request.id },
+      data: {
+        status: "rejected",
+        reviewedAt: new Date(),
+        reviewedBy: req.user.id,
+      },
+    });
 
-    res.json({ success: true, message: "Request rejected", data: request });
+    res.json({ success: true, message: "Request rejected", data: updatedRequest });
 
     createNotification({
       recipientId: request.studentId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "class_join_rejected",
       title: "Class Request Rejected",
-      message: `Your request to join the class was rejected.`,
+      message: "Your request to join the class was rejected.",
       relatedId: request.classId,
-      relatedModel: "Class"
+      relatedModel: "Class",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -176,9 +220,19 @@ const rejectRequest = async (req, res) => {
 // @access  Private (Student only)
 const getMyRequests = async (req, res) => {
   try {
-    const requests = await ClassJoinRequest.find({ studentId: req.user._id })
-      .populate("classId", "className teacherId")
-      .sort({ createdAt: -1 });
+    const rawRequests = await prisma.classJoinRequest.findMany({
+      where: { studentId: req.user.id },
+      include: {
+        class: { select: { id: true, className: true, teacherId: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    const requests = rawRequests.map(({ class: cls, ...r }) => ({
+      ...r,
+      classId: cls || r.classId,
+    }));
+
     res.json({ success: true, data: requests });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

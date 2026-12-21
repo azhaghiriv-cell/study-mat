@@ -1,12 +1,13 @@
-const Subject = require("../models/Subject");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 
 // @desc    Get all subjects
 // @route   GET /api/subjects
 // @access  Private
 const getAllSubjects = async (req, res) => {
   try {
-    const subjects = await Subject.find({ status: "active" });
+    const subjects = await prisma.subject.findMany({
+      where: { status: "active" },
+    });
     res.json({ success: true, data: subjects });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -21,28 +22,38 @@ const assignSubjectToClass = async (req, res) => {
     const { classId } = req.params;
     const { subjectId } = req.body;
 
-    const classData = await Class.findById(classId);
+    const classData = await prisma.class.findUnique({
+      where: { id: classId },
+      include: { subjects: { select: { id: true } } },
+    });
     if (!classData) {
       return res.status(404).json({ success: false, message: "Class not found" });
     }
 
-    if (classData.teacherId.toString() !== req.user._id.toString()) {
+    if (!classData.teacherId || classData.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    const subject = await Subject.findById(subjectId);
+    const subject = await prisma.subject.findUnique({ where: { id: subjectId } });
     if (!subject) {
       return res.status(404).json({ success: false, message: "Subject not found" });
     }
 
-    if (classData.subjects.includes(subjectId)) {
+    if (classData.subjects.some((s) => s.id === subjectId)) {
       return res.status(400).json({ success: false, message: "Subject already assigned to this class" });
     }
 
-    classData.subjects.push(subjectId);
-    await classData.save();
+    const updatedClass = await prisma.class.update({
+      where: { id: classId },
+      data: {
+        subjects: {
+          connect: { id: subjectId },
+        },
+      },
+      include: { subjects: true },
+    });
 
-    res.json({ success: true, message: "Subject assigned successfully", data: classData });
+    res.json({ success: true, message: "Subject assigned successfully", data: updatedClass });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -54,8 +65,11 @@ const assignSubjectToClass = async (req, res) => {
 const getClassSubjects = async (req, res) => {
   try {
     const { classId } = req.params;
-    const classData = await Class.findById(classId).populate("subjects");
-    
+    const classData = await prisma.class.findUnique({
+      where: { id: classId },
+      include: { subjects: true },
+    });
+
     if (!classData) {
       return res.status(404).json({ success: false, message: "Class not found" });
     }
@@ -63,25 +77,25 @@ const getClassSubjects = async (req, res) => {
     let allowedSubjects = classData.subjects;
 
     if (req.user.role === "teacher") {
-      const TeacherAssignment = require("../models/TeacherAssignment");
-      const Standard = require("../models/Standard");
-      const Section = require("../models/Section");
-      
-      const standard = await Standard.findOne({ name: classData.standard });
-      const section = await Section.findOne({ name: classData.section, standardId: standard?._id });
-      
+      const standard = await prisma.standard.findUnique({ where: { name: classData.standard } });
+      const section = standard
+        ? await prisma.section.findFirst({ where: { name: classData.section, standardId: standard.id } })
+        : null;
+
       if (standard && section) {
-        const assignments = await TeacherAssignment.find({
-          teacherId: req.user._id,
-          standardId: standard._id,
-          sectionId: section._id
+        const assignments = await prisma.teacherAssignment.findMany({
+          where: {
+            teacherId: req.user.id,
+            standardId: standard.id,
+            sectionId: section.id,
+          },
         });
-        
-        const teacherSubjects = assignments.map(a => a.subject).filter(s => s);
-        
+
+        const teacherSubjects = assignments.map((a) => a.subject).filter((s) => s);
+
         if (teacherSubjects.length > 0) {
-          allowedSubjects = classData.subjects.filter(sub => 
-            teacherSubjects.some(ts => ts.toLowerCase() === sub.name.toLowerCase())
+          allowedSubjects = classData.subjects.filter((sub) =>
+            teacherSubjects.some((ts) => ts.toLowerCase() === sub.name.toLowerCase())
           );
         }
       }

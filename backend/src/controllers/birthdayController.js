@@ -1,6 +1,4 @@
-const User = require("../models/User");
-const Class = require("../models/Class");
-const BirthdayWish = require("../models/BirthdayWish");
+const { prisma } = require("../config/prisma");
 const {
   getSchoolLocalTodayStr,
   getSchoolNextMidnightDate,
@@ -14,12 +12,22 @@ const {
 const getTodayBirthdays = async (req, res) => {
   try {
     const todayStr = getSchoolLocalTodayStr();
-    
+
     // Find active users with a valid dateOfBirth
-    const candidates = await User.find({
-      status: "active",
-      dateOfBirth: { $exists: true, $ne: null }
-    }).select("-password");
+    const candidates = await prisma.user.findMany({
+      where: {
+        status: "active",
+        dateOfBirth: { not: null },
+      },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        profilePic: true,
+        dateOfBirth: true,
+        designation: true,
+      },
+    });
 
     const birthdayUsers = [];
 
@@ -30,12 +38,14 @@ const getTodayBirthdays = async (req, res) => {
         let designation = null;
 
         if (user.role === "student") {
-          const studentClass = await Class.findOne({ students: user._id });
+          const studentClass = await prisma.class.findFirst({
+            where: { students: { some: { id: user.id } } },
+          });
           if (studentClass) {
             classInfo = {
               standard: studentClass.standard,
               section: studentClass.section,
-              name: `${studentClass.standard}-${studentClass.section}`
+              name: `${studentClass.standard}-${studentClass.section}`,
             };
           }
         } else if (user.role === "teacher") {
@@ -46,14 +56,15 @@ const getTodayBirthdays = async (req, res) => {
 
         // Return ONLY non-sensitive, public birthday card fields
         birthdayUsers.push({
-          _id: user._id,
+          id: user.id,
+          _id: user.id,
           name: user.name,
           role: user.role,
           profilePic: user.profilePic || "",
           dateOfBirth: user.dateOfBirth,
           age,
           classInfo,
-          designation
+          designation,
         });
       }
     }
@@ -62,7 +73,7 @@ const getTodayBirthdays = async (req, res) => {
       success: true,
       celebrationDate: todayStr,
       count: birthdayUsers.length,
-      data: birthdayUsers
+      data: birthdayUsers,
     });
   } catch (error) {
     console.error("Error in getTodayBirthdays:", error);
@@ -76,17 +87,20 @@ const getTodayBirthdays = async (req, res) => {
 const getTodayWishes = async (req, res) => {
   try {
     const todayStr = getSchoolLocalTodayStr();
-    
+
     // Fetch only active, non-expired wishes for today
-    const wishes = await BirthdayWish.find({
-      celebrationDate: todayStr,
-      expiresAt: { $gt: new Date() }
-    }).sort({ createdAt: 1 });
+    const wishes = await prisma.birthdayWish.findMany({
+      where: {
+        celebrationDate: todayStr,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: "asc" },
+    });
 
     res.json({
       success: true,
       celebrationDate: todayStr,
-      data: wishes
+      data: wishes,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -102,7 +116,7 @@ const createWish = async (req, res) => {
     if (req.user.role !== "principal" && req.user.role !== "teacher") {
       return res.status(403).json({
         success: false,
-        message: "Only Principal and Teacher accounts can post birthday wishes."
+        message: "Only Principal and Teacher accounts can post birthday wishes.",
       });
     }
 
@@ -112,45 +126,47 @@ const createWish = async (req, res) => {
     if (!message || typeof message !== "string" || message.trim().length === 0) {
       return res.status(400).json({
         success: false,
-        message: "Wish message cannot be empty."
+        message: "Wish message cannot be empty.",
       });
     }
 
     if (message.trim().length > 500) {
       return res.status(400).json({
         success: false,
-        message: "Wish message cannot exceed 500 characters."
+        message: "Wish message cannot exceed 500 characters.",
       });
     }
 
-    const targetUser = await User.findById(targetUserId);
+    const targetUser = await prisma.user.findUnique({ where: { id: targetUserId } });
     if (!targetUser || targetUser.status !== "active") {
       return res.status(404).json({
         success: false,
-        message: "Birthday user not found."
+        message: "Birthday user not found.",
       });
     }
 
     const todayStr = getSchoolLocalTodayStr();
-    
+
     // Verify target user actually has a birthday today
     if (!isBirthdayToday(targetUser.dateOfBirth, todayStr)) {
       return res.status(400).json({
         success: false,
-        message: "Target user is not celebrating a birthday today."
+        message: "Target user is not celebrating a birthday today.",
       });
     }
 
     const expiresAt = getSchoolNextMidnightDate();
 
-    const wish = await BirthdayWish.create({
-      targetUserId: targetUser._id,
-      senderId: req.user._id,
-      senderName: req.user.name,
-      senderRole: req.user.role,
-      message: message.trim(),
-      celebrationDate: todayStr,
-      expiresAt
+    const wish = await prisma.birthdayWish.create({
+      data: {
+        targetUserId: targetUser.id,
+        senderId: req.user.id,
+        senderName: req.user.name,
+        senderRole: req.user.role,
+        message: message.trim(),
+        celebrationDate: todayStr,
+        expiresAt,
+      },
     });
 
     // Notify via Socket.IO if available
@@ -167,7 +183,7 @@ const createWish = async (req, res) => {
     res.status(201).json({
       success: true,
       message: "Birthday wish posted successfully.",
-      data: wish
+      data: wish,
     });
   } catch (error) {
     console.error("Error in createWish:", error);
@@ -181,25 +197,25 @@ const createWish = async (req, res) => {
 const deleteWish = async (req, res) => {
   try {
     const { wishId } = req.params;
-    const wish = await BirthdayWish.findById(wishId);
+    const wish = await prisma.birthdayWish.findUnique({ where: { id: wishId } });
 
     if (!wish) {
       return res.status(404).json({ success: false, message: "Wish not found." });
     }
 
     // Only sender or principal can delete
-    if (req.user.role !== "principal" && wish.senderId.toString() !== req.user._id.toString()) {
+    if (req.user.role !== "principal" && wish.senderId !== req.user.id) {
       return res.status(403).json({
         success: false,
-        message: "Not authorized to delete this wish."
+        message: "Not authorized to delete this wish.",
       });
     }
 
-    await BirthdayWish.findByIdAndDelete(wishId);
+    await prisma.birthdayWish.delete({ where: { id: wishId } });
 
     res.json({
       success: true,
-      message: "Birthday wish deleted successfully."
+      message: "Birthday wish deleted successfully.",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

@@ -1,7 +1,26 @@
-const Project = require("../models/Project");
-const ProjectSubmission = require("../models/ProjectSubmission");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 const { createNotification } = require("../services/notificationService");
+
+const formatProject = (p) => {
+  if (!p) return p;
+  const { class: cls, subject, teacher, ...rest } = p;
+  return {
+    ...rest,
+    ...(cls !== undefined ? { classId: cls } : {}),
+    ...(subject !== undefined ? { subjectId: subject } : {}),
+    ...(teacher !== undefined ? { teacherId: teacher } : {}),
+  };
+};
+
+const formatProjectSubmission = (sub) => {
+  if (!sub) return sub;
+  const { student, project, ...rest } = sub;
+  return {
+    ...rest,
+    ...(student !== undefined ? { studentId: student } : {}),
+    ...(project !== undefined ? { projectId: formatProject(project) } : {}),
+  };
+};
 
 // @desc    Create new project
 // @route   POST /api/projects
@@ -9,51 +28,56 @@ const { createNotification } = require("../services/notificationService");
 const createProject = async (req, res) => {
   try {
     const { title, description, instructions, classId, subjectId, startDate, dueDate, maxMarks, attachments, status } = req.body;
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
 
-    const classData = await Class.findById(classId);
-    if (!classData || classData.teacherId.toString() !== teacherId.toString()) {
+    const classData = await prisma.class.findUnique({
+      where: { id: classId },
+      include: { students: { select: { id: true } } },
+    });
+    if (!classData || classData.teacherId !== teacherId) {
       return res.status(403).json({ success: false, message: "Class not found or unauthorized" });
     }
 
-    const project = await Project.create({
-      title,
-      description,
-      instructions,
-      classId,
-      subjectId,
-      teacherId,
-      startDate,
-      dueDate,
-      maxMarks,
-      attachments: attachments || [],
-      status: status || "draft",
-      publishedAt: status === "published" ? Date.now() : null,
+    const project = await prisma.project.create({
+      data: {
+        title,
+        description,
+        instructions: instructions || null,
+        classId,
+        subjectId,
+        teacherId,
+        startDate: new Date(startDate),
+        dueDate: new Date(dueDate),
+        maxMarks: maxMarks !== undefined && maxMarks !== null && maxMarks !== "" ? Number(maxMarks) : null,
+        attachments: attachments || [],
+        status: status || "draft",
+        publishedAt: status === "published" ? new Date() : null,
+      },
     });
 
     res.status(201).json({ success: true, message: "Project created", data: project });
 
     if (status === "published") {
-      classData.students.forEach(studentId => {
+      classData.students.forEach((student) => {
         createNotification({
-          recipientId: studentId,
+          recipientId: student.id,
           senderId: teacherId,
           type: "project_assigned",
           title: "New Project Assigned",
           message: `${title} has been assigned for ${classData.className}. Due: ${new Date(dueDate).toLocaleDateString()}`,
-          relatedId: project._id,
-          relatedModel: "Project"
+          relatedId: project.id,
+          relatedModel: "Project",
         });
       });
-      
+
       createNotification({
         recipientId: teacherId,
         senderId: teacherId,
         type: "project_created",
         title: "Project Published",
         message: `You successfully published project '${title}' for ${classData.className}.`,
-        relatedId: project._id,
-        relatedModel: "Project"
+        relatedId: project.id,
+        relatedModel: "Project",
       });
     }
   } catch (error) {
@@ -66,11 +90,15 @@ const createProject = async (req, res) => {
 // @access  Private (Teacher)
 const getTeacherProjects = async (req, res) => {
   try {
-    const projects = await Project.find({ teacherId: req.user._id })
-      .populate("classId", "className")
-      .populate("subjectId", "name")
-      .sort({ createdAt: -1 });
-    res.json({ success: true, data: projects });
+    const projects = await prisma.project.findMany({
+      where: { teacherId: req.user.id },
+      include: {
+        class: { select: { id: true, className: true } },
+        subject: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    res.json({ success: true, data: projects.map(formatProject) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -81,21 +109,29 @@ const getTeacherProjects = async (req, res) => {
 // @access  Private (Student)
 const getStudentProjects = async (req, res) => {
   try {
-    const studentClass = await Class.findOne({ students: req.user._id });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: req.user.id } } },
+    });
     if (!studentClass) return res.json({ success: true, data: [] });
 
-    const projects = await Project.find({ classId: studentClass._id, status: "published" })
-      .populate("subjectId", "name")
-      .populate("teacherId", "name")
-      .sort({ dueDate: 1 });
-      
+    const projects = await prisma.project.findMany({
+      where: { classId: studentClass.id, status: "published" },
+      include: {
+        subject: { select: { id: true, name: true } },
+        teacher: { select: { id: true, name: true } },
+      },
+      orderBy: { dueDate: "asc" },
+    });
+
     // Fetch submissions to attach status
-    const submissions = await ProjectSubmission.find({ studentId: req.user._id });
-    const formatted = projects.map(p => {
-      const sub = submissions.find(s => s.projectId.toString() === p._id.toString());
+    const submissions = await prisma.projectSubmission.findMany({
+      where: { studentId: req.user.id },
+    });
+    const formatted = projects.map((p) => {
+      const sub = submissions.find((s) => s.projectId === p.id);
       return {
-        ...p.toObject(),
-        submissionStatus: sub ? sub.status : null
+        ...formatProject(p),
+        submissionStatus: sub ? sub.status : null,
       };
     });
 
@@ -110,14 +146,18 @@ const getStudentProjects = async (req, res) => {
 // @access  Private
 const getProjectById = async (req, res) => {
   try {
-    const project = await Project.findById(req.params.id)
-      .populate("classId", "className students")
-      .populate("subjectId", "name")
-      .populate("teacherId", "name");
+    const project = await prisma.project.findUnique({
+      where: { id: req.params.id },
+      include: {
+        class: { select: { id: true, className: true, students: { select: { id: true } } } },
+        subject: { select: { id: true, name: true } },
+        teacher: { select: { id: true, name: true } },
+      },
+    });
 
     if (!project) return res.status(404).json({ success: false, message: "Project not found" });
 
-    res.json({ success: true, data: project });
+    res.json({ success: true, data: formatProject(project) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -130,42 +170,51 @@ const submitProject = async (req, res) => {
   try {
     const { id } = req.params;
     const { answerText } = req.body || {};
-    const studentId = req.user._id;
+    const studentId = req.user.id;
 
-    const project = await Project.findById(id);
+    const project = await prisma.project.findUnique({ where: { id } });
     if (!project || project.status !== "published") {
       return res.status(404).json({ success: false, message: "Project not found" });
     }
 
-    let attachments = [];
+    const attachments = [];
     if (req.file) {
       attachments.push({
         fileName: req.file.originalname,
         fileType: req.file.mimetype,
         url: req.file.path,
-        publicId: req.file.filename
+        publicId: req.file.filename,
       });
     }
 
-    let submission = await ProjectSubmission.findOne({ projectId: id, studentId });
+    let submission = await prisma.projectSubmission.findFirst({
+      where: { projectId: id, studentId },
+    });
     if (submission) {
       if (submission.status === "pending_approval" || submission.status === "approved") {
         return res.status(400).json({ success: false, message: "Completion already requested" });
       }
-      submission.status = "pending_approval";
-      submission.submittedAt = Date.now();
-      if (answerText) submission.answerText = answerText;
-      if (attachments.length > 0) submission.attachments = attachments;
-      await submission.save();
-    } else {
-      submission = await ProjectSubmission.create({
-        projectId: id,
-        studentId,
-        classId: project.classId,
-        submittedAt: Date.now(),
+      const updateData = {
         status: "pending_approval",
-        answerText: answerText || "",
-        attachments
+        submittedAt: new Date(),
+      };
+      if (answerText) updateData.answerText = answerText;
+      if (attachments.length > 0) updateData.attachments = attachments;
+      submission = await prisma.projectSubmission.update({
+        where: { id: submission.id },
+        data: updateData,
+      });
+    } else {
+      submission = await prisma.projectSubmission.create({
+        data: {
+          projectId: id,
+          studentId,
+          classId: project.classId,
+          submittedAt: new Date(),
+          status: "pending_approval",
+          answerText: answerText || "",
+          attachments,
+        },
       });
     }
 
@@ -177,8 +226,8 @@ const submitProject = async (req, res) => {
       type: "project_completion_request",
       title: "Project Completion Request",
       message: `A student requested approval for ${project.title}`,
-      relatedId: submission._id,
-      relatedModel: "ProjectSubmission"
+      relatedId: submission.id,
+      relatedModel: "ProjectSubmission",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -190,21 +239,21 @@ const submitProject = async (req, res) => {
 // @access  Private (Teacher)
 const getTeacherApprovals = async (req, res) => {
   try {
-    const projects = await Project.find({ teacherId: req.user._id }).select('_id');
-    const projectIds = projects.map(p => p._id);
+    const submissions = await prisma.projectSubmission.findMany({
+      where: { project: { teacherId: req.user.id } },
+      include: {
+        student: { select: { id: true, name: true } },
+        project: {
+          include: {
+            class: { select: { id: true, className: true } },
+            subject: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { submittedAt: "desc" },
+    });
 
-    const submissions = await ProjectSubmission.find({ projectId: { $in: projectIds } })
-      .populate("studentId", "name")
-      .populate({
-        path: "projectId",
-        populate: [
-          { path: "classId", select: "className" },
-          { path: "subjectId", select: "name" }
-        ]
-      })
-      .sort({ submittedAt: -1 });
-
-    res.json({ success: true, data: submissions });
+    res.json({ success: true, data: submissions.map(formatProjectSubmission) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -222,28 +271,35 @@ const reviewSubmission = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid status" });
     }
 
-    const submission = await ProjectSubmission.findById(id).populate("projectId");
-    if (!submission || submission.projectId.teacherId.toString() !== req.user._id.toString()) {
+    const submission = await prisma.projectSubmission.findUnique({
+      where: { id },
+      include: { project: true },
+    });
+    if (!submission || submission.project.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    submission.status = status;
-    submission.feedback = feedback || "";
-    submission.reviewedAt = Date.now();
-    submission.reviewedBy = req.user._id;
-    await submission.save();
+    await prisma.projectSubmission.update({
+      where: { id },
+      data: {
+        status,
+        feedback: feedback || "",
+        reviewedAt: new Date(),
+        reviewedBy: req.user.id,
+      },
+    });
 
     res.json({ success: true, message: `Project marked as ${status}` });
 
     const title = status === "approved" ? "Project Approved" : "Project Revision Required";
     createNotification({
       recipientId: submission.studentId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "project_reviewed",
       title,
-      message: `Your project '${submission.projectId.title}' has been reviewed: ${title}`,
-      relatedId: submission._id,
-      relatedModel: "ProjectSubmission"
+      message: `Your project '${submission.project.title}' has been reviewed: ${title}`,
+      relatedId: submission.id,
+      relatedModel: "ProjectSubmission",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -255,7 +311,9 @@ const reviewSubmission = async (req, res) => {
 // @access  Private (Student)
 const getStudentHistory = async (req, res) => {
   try {
-    const submissions = await ProjectSubmission.find({ studentId: req.user._id });
+    const submissions = await prisma.projectSubmission.findMany({
+      where: { studentId: req.user.id },
+    });
     res.json({ success: true, data: submissions });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

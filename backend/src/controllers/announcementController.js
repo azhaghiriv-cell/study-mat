@@ -1,5 +1,4 @@
-const Announcement = require('../models/Announcement');
-const Class = require('../models/Class');
+const { prisma } = require('../config/prisma');
 
 exports.createAnnouncement = async (req, res) => {
   try {
@@ -9,51 +8,74 @@ exports.createAnnouncement = async (req, res) => {
       if (!classId) {
         return res.status(400).json({ success: false, message: 'Class is required for teacher announcements.' });
       }
-      
-      const cls = await Class.findById(classId);
-      if (!cls || cls.teacherId.toString() !== req.user._id.toString()) {
+
+      const cls = await prisma.class.findUnique({ where: { id: classId } });
+      if (!cls || cls.teacherId !== req.user.id) {
         return res.status(403).json({ success: false, message: 'Only class teachers can create announcements for their class.' });
       }
     }
 
-    const announcement = await Announcement.create({
-      title,
-      message,
-      createdBy: req.user._id,
-      role: req.user.role,
-      targetAudience,
-      classId: req.user.role === 'teacher' ? classId : (classId || null),
-      isImportant: isImportant || false
+    const audienceArray = Array.isArray(targetAudience)
+      ? targetAudience
+      : targetAudience
+        ? [targetAudience]
+        : [];
+
+    const announcement = await prisma.announcement.create({
+      data: {
+        title,
+        message,
+        createdBy: req.user.id,
+        role: req.user.role,
+        targetAudience: audienceArray,
+        classId: req.user.role === 'teacher' ? classId : (classId || null),
+        isImportant: Boolean(isImportant),
+      },
     });
 
     // -- FCM Bulk Push Notification Logic --
     try {
-      const User = require('../models/User');
       const admin = require('../config/firebaseInit');
 
-      let userQuery = { status: 'active', fcmTokens: { $exists: true, $not: { $size: 0 } } };
-      
-      if (targetAudience === 'student') {
-        userQuery.role = 'student';
+      const userWhere = {
+        status: 'active',
+        fcmTokens: { isEmpty: false },
+      };
+
+      const isSingleStudent = targetAudience === 'student' || (audienceArray.length === 1 && audienceArray[0] === 'student');
+      const isSingleTeacher = targetAudience === 'teacher' || (audienceArray.length === 1 && audienceArray[0] === 'teacher');
+      const isSingleParent = targetAudience === 'parent' || (audienceArray.length === 1 && audienceArray[0] === 'parent');
+
+      if (isSingleStudent) {
+        userWhere.role = 'student';
         if (announcement.classId) {
-           const cls = await Class.findById(announcement.classId);
-           if (cls) userQuery._id = { $in: cls.students };
+          const cls = await prisma.class.findUnique({
+            where: { id: announcement.classId },
+            include: { students: { select: { id: true } } },
+          });
+          if (cls) userWhere.id = { in: cls.students.map((s) => s.id) };
         }
-      } else if (targetAudience === 'teacher') {
-        userQuery.role = 'teacher';
-      } else if (targetAudience === 'parent') {
-        userQuery.role = 'parent';
+      } else if (isSingleTeacher) {
+        userWhere.role = 'teacher';
+      } else if (isSingleParent) {
+        userWhere.role = 'parent';
         if (announcement.classId) {
-           const cls = await Class.findById(announcement.classId);
-           if (cls) userQuery.children = { $in: cls.students };
+          const cls = await prisma.class.findUnique({
+            where: { id: announcement.classId },
+            include: { students: { select: { id: true } } },
+          });
+          if (cls) userWhere.children = { some: { id: { in: cls.students.map((s) => s.id) } } };
         }
       } else {
-         userQuery.role = { $in: ['student', 'teacher', 'parent'] };
+        userWhere.role = { in: ['student', 'teacher', 'parent'] };
       }
 
-      const usersToNotify = await User.find(userQuery).select('fcmTokens');
-      let allTokens = [];
-      usersToNotify.forEach(u => {
+      const usersToNotify = await prisma.user.findMany({
+        where: userWhere,
+        select: { fcmTokens: true },
+      });
+      const allTokens = [];
+      usersToNotify.forEach((u) => {
         if (u.fcmTokens) {
           allTokens.push(...u.fcmTokens);
         }
@@ -67,10 +89,10 @@ exports.createAnnouncement = async (req, res) => {
           },
           data: {
             type: 'announcement',
-            url: '/'
-          }
+            url: '/',
+          },
         };
-        
+
         // FCM supports max 1000 tokens per request, so chunk it
         const chunkSize = 1000;
         for (let i = 0; i < allTokens.length; i += chunkSize) {
@@ -79,7 +101,7 @@ exports.createAnnouncement = async (req, res) => {
         }
       }
     } catch (pushErr) {
-      console.error("Announcement Push Error:", pushErr);
+      console.error('Announcement Push Error:', pushErr);
     }
     // -- End Push Notification Logic --
 
@@ -91,34 +113,36 @@ exports.createAnnouncement = async (req, res) => {
 
 exports.getUnreadAnnouncements = async (req, res) => {
   try {
-    let query = { readBy: { $ne: req.user._id } };
+    const where = {
+      NOT: { readBy: { has: req.user.id } },
+    };
 
     if (req.user.role === 'student') {
-      // Find class student belongs to
-      const studentClass = await Class.findOne({ students: req.user._id });
+      const studentClass = await prisma.class.findFirst({
+        where: { students: { some: { id: req.user.id } } },
+      });
       if (!studentClass) {
-         query = { _id: null }; // No announcements if no class
-      } else {
-         query.targetAudience = 'student';
-         query.$or = [
-           { role: 'principal' },
-           { role: 'teacher', classId: studentClass._id }
-         ];
+        return res.status(200).json({ success: true, data: [] });
       }
+      where.targetAudience = { has: 'student' };
+      where.OR = [
+        { role: 'principal' },
+        { role: 'teacher', classId: studentClass.id },
+      ];
     } else if (req.user.role === 'teacher') {
-      query.targetAudience = 'teacher';
-      query.role = 'principal';
+      where.targetAudience = { has: 'teacher' };
+      where.role = 'principal';
     } else if (req.user.role === 'parent') {
-      query.targetAudience = 'parent';
-      // To keep it simple, fetch principal announcements for parents, or class announcements if we check their children's classes
-      // Assuming parent logic can just fetch principal for now unless specified
-      query.role = 'principal';
+      where.targetAudience = { has: 'parent' };
+      where.role = 'principal';
     } else if (req.user.role === 'principal') {
-      // Principal doesn't get announcements in this spec
-      query = { _id: null };
+      return res.status(200).json({ success: true, data: [] });
     }
 
-    const announcements = await Announcement.find(query).sort({ createdAt: -1 });
+    const announcements = await prisma.announcement.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+    });
     res.status(200).json({ success: true, data: announcements });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -128,9 +152,13 @@ exports.getUnreadAnnouncements = async (req, res) => {
 exports.markAsRead = async (req, res) => {
   try {
     const { id } = req.params;
-    await Announcement.findByIdAndUpdate(id, {
-      $addToSet: { readBy: req.user._id }
-    });
+    const ann = await prisma.announcement.findUnique({ where: { id } });
+    if (ann && !ann.readBy.includes(req.user.id)) {
+      await prisma.announcement.update({
+        where: { id },
+        data: { readBy: { push: req.user.id } },
+      });
+    }
     res.status(200).json({ success: true, message: 'Marked as read' });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -139,10 +167,16 @@ exports.markAsRead = async (req, res) => {
 
 exports.getMyAnnouncements = async (req, res) => {
   try {
-    const announcements = await Announcement.find({ createdBy: req.user._id })
-      .populate('classId', 'className standard section')
-      .sort({ createdAt: -1 });
-    res.status(200).json({ success: true, data: announcements });
+    const announcements = await prisma.announcement.findMany({
+      where: { createdBy: req.user.id },
+      include: { class: { select: { id: true, className: true, standard: true, section: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    const formatted = announcements.map(({ class: cls, ...rest }) => ({
+      ...rest,
+      classId: cls,
+    }));
+    res.status(200).json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -150,11 +184,13 @@ exports.getMyAnnouncements = async (req, res) => {
 
 exports.deleteAnnouncement = async (req, res) => {
   try {
-    const announcement = await Announcement.findOne({ _id: req.params.id, createdBy: req.user._id });
+    const announcement = await prisma.announcement.findFirst({
+      where: { id: req.params.id, createdBy: req.user.id },
+    });
     if (!announcement) {
       return res.status(404).json({ success: false, message: 'Announcement not found or unauthorized' });
     }
-    await announcement.deleteOne();
+    await prisma.announcement.delete({ where: { id: req.params.id } });
     res.status(200).json({ success: true, message: 'Announcement deleted' });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

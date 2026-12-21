@@ -1,7 +1,6 @@
-const Notification = require("../models/Notification");
-const User = require("../models/User");
+const { prisma } = require("../config/prisma");
 const { getIo } = require("../utils/socket");
-const admin = require("../config/firebaseInit");
+require("../config/firebaseInit");
 
 const createNotification = async ({
   recipientId,
@@ -10,27 +9,34 @@ const createNotification = async ({
   title,
   message,
   relatedId,
-  relatedModel
+  relatedModel,
 }) => {
   try {
-    const notification = await Notification.create({
-      recipientId,
-      senderId,
-      type,
-      title,
-      message,
-      relatedId,
-      relatedModel
+    const notification = await prisma.notification.create({
+      data: {
+        recipientId: String(recipientId),
+        senderId: senderId ? String(senderId) : null,
+        type,
+        title,
+        message,
+        relatedId: relatedId ? String(relatedId) : null,
+        relatedModel: relatedModel || null,
+      },
     });
 
+    const payload = { ...notification, _id: notification.id };
     const io = getIo();
-    io.to(`user:${recipientId}`).emit("notification:new", notification);
+    io.to(`user:${recipientId}`).emit("notification:new", payload);
 
     // Send FCM Web Push Notification
-    const user = await User.findById(recipientId).select("fcmTokens");
+    const user = await prisma.user.findUnique({
+      where: { id: String(recipientId) },
+      select: { fcmTokens: true },
+    });
+
     if (user && user.fcmTokens && user.fcmTokens.length > 0) {
-      const { getMessaging } = require('firebase-admin/messaging');
-      
+      const { getMessaging } = require("firebase-admin/messaging");
+
       const messageObj = {
         notification: {
           title: title || "New Notification",
@@ -39,11 +45,11 @@ const createNotification = async ({
         data: {
           type: type || "general",
           relatedId: String(relatedId || ""),
-          url: "/"
+          url: "/",
         },
-        tokens: user.fcmTokens
+        tokens: user.fcmTokens,
       };
-      
+
       try {
         await getMessaging().sendEachForMulticast(messageObj);
       } catch (fcmError) {
@@ -51,7 +57,7 @@ const createNotification = async ({
       }
     }
 
-    return notification;
+    return payload;
   } catch (error) {
     console.error("Error creating notification:", error);
   }

@@ -1,4 +1,6 @@
-const User = require("../models/User");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const { prisma } = require("../config/prisma");
 const generateToken = require("../utils/generateToken");
 
 // @desc    Register a new user
@@ -16,7 +18,7 @@ const registerUser = async (req, res) => {
       return res.status(400).json({ success: false, message: "Public registration is only available for students." });
     }
 
-    const userExists = await User.findOne({ email });
+    const userExists = email ? await prisma.user.findUnique({ where: { email } }) : null;
 
     if (userExists) {
       return res.status(400).json({ success: false, message: "User already exists" });
@@ -27,45 +29,58 @@ const registerUser = async (req, res) => {
       status = "pending";
     }
 
-    const user = await User.create({
-      name,
-      email,
-      password,
-      role: role || "student",
-      status,
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(password, salt);
+
+    const user = await prisma.user.create({
+      data: {
+        name,
+        email,
+        password: hashedPassword,
+        role: role || "student",
+        status,
+      },
     });
 
     if (user) {
-      if (user.role === 'student' && req.body.classId) {
-        const Class = require("../models/Class");
-        const Enrollment = require("../models/Enrollment");
-        const AcademicYear = require("../models/AcademicYear");
-        
+      if (user.role === "student" && req.body.classId) {
         // Auto-enroll the student directly into the class
-        const targetClass = await Class.findById(req.body.classId);
+        const targetClass = await prisma.class.findUnique({
+          where: { id: req.body.classId },
+          include: { students: { select: { id: true } } },
+        });
         if (targetClass) {
-          if (!targetClass.students.includes(user._id)) {
-            targetClass.students.push(user._id);
-            await targetClass.save();
+          const alreadyInClass = targetClass.students.some((s) => s.id === user.id);
+          if (!alreadyInClass) {
+            await prisma.class.update({
+              where: { id: targetClass.id },
+              data: {
+                students: {
+                  connect: { id: user.id },
+                },
+              },
+            });
           }
 
           // Create active enrollment if there's an active academic year
-          const activeYear = await AcademicYear.findOne({ status: 'active' });
+          const activeYear = await prisma.academicYear.findFirst({ where: { status: "active" } });
           if (activeYear) {
-            await Enrollment.create({
-              studentId: user._id,
-              academicYearId: activeYear._id,
-              classId: targetClass._id,
-              status: "active",
-              type: "new_admission"
+            await prisma.enrollment.create({
+              data: {
+                studentId: user.id,
+                academicYearId: activeYear.id,
+                classId: targetClass.id,
+                status: "active",
+                type: "new_admission",
+              },
             });
           }
         }
       }
 
       const sessionVersion = user.sessionVersion || 1;
-      const accessToken = generateToken.generateAccessToken(user._id, user.role, sessionVersion);
-      const refreshToken = generateToken.generateRefreshToken(user._id, sessionVersion);
+      const accessToken = generateToken.generateAccessToken(user.id, user.role, sessionVersion);
+      const refreshToken = generateToken.generateRefreshToken(user.id, sessionVersion);
 
       res.cookie("jwt_refresh", refreshToken, {
         httpOnly: true,
@@ -79,7 +94,7 @@ const registerUser = async (req, res) => {
         message: "User registered successfully",
         token: accessToken,
         user: {
-          id: user._id,
+          id: user.id,
           name: user.name,
           email: user.email,
           role: user.role,
@@ -102,15 +117,16 @@ const loginUser = async (req, res) => {
   try {
     const { email, password } = req.body;
     const identifier = email ? email.trim() : "";
-    const SecurityEvent = require("../models/SecurityEvent");
 
-    const user = await User.findOne({ 
-      $or: [
-        { email: identifier.toLowerCase() },
-        { mobileNumber: identifier },
-        { phone: identifier },
-        { studentId: identifier }
-      ] 
+    const user = await prisma.user.findFirst({
+      where: {
+        OR: [
+          { email: identifier.toLowerCase() },
+          { mobileNumber: identifier },
+          { phone: identifier },
+          { studentId: identifier },
+        ],
+      },
     });
 
     if (!user) {
@@ -123,30 +139,43 @@ const loginUser = async (req, res) => {
       return res.status(429).json({ success: false, message: `Account temporarily locked. Try again in ${waitMinutes} minutes.` });
     }
 
-    const isMatch = await user.matchPassword(password);
+    const isMatch = await bcrypt.compare(password, user.password);
 
     if (!isMatch) {
-      user.loginAttempts = (user.loginAttempts || 0) + 1;
+      const newLoginAttempts = (user.loginAttempts || 0) + 1;
       let lockMessage = "Invalid email or password";
-      if (user.loginAttempts >= 5) {
+      let newLockUntil = user.lockUntil;
+
+      if (newLoginAttempts >= 5) {
         // Lock for 15 minutes
-        user.lockUntil = new Date(Date.now() + 15 * 60 * 1000);
+        newLockUntil = new Date(Date.now() + 15 * 60 * 1000);
         lockMessage = "Account temporarily locked due to too many failed attempts.";
-        
-        await SecurityEvent.create({
-          targetId: user._id,
-          eventType: "account_locked",
-          ipAddress: req.ip,
-          userAgent: req.headers["user-agent"]
+
+        await prisma.securityEvent.create({
+          data: {
+            targetId: user.id,
+            eventType: "account_locked",
+            ipAddress: req.ip,
+            userAgent: req.headers["user-agent"],
+          },
         });
       }
-      await user.save();
 
-      await SecurityEvent.create({
-        targetId: user._id,
-        eventType: "login_failed",
-        ipAddress: req.ip,
-        userAgent: req.headers["user-agent"]
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          loginAttempts: newLoginAttempts,
+          lockUntil: newLockUntil,
+        },
+      });
+
+      await prisma.securityEvent.create({
+        data: {
+          targetId: user.id,
+          eventType: "login_failed",
+          ipAddress: req.ip,
+          userAgent: req.headers["user-agent"],
+        },
       });
 
       return res.status(401).json({ success: false, message: lockMessage });
@@ -172,21 +201,27 @@ const loginUser = async (req, res) => {
     }
 
     // Reset lock state
-    user.loginAttempts = 0;
-    user.lockUntil = undefined;
-    await user.save();
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        loginAttempts: 0,
+        lockUntil: null,
+      },
+    });
 
-    await SecurityEvent.create({
-      actorId: user._id,
-      targetId: user._id,
-      eventType: "login_success",
-      ipAddress: req.ip,
-      userAgent: req.headers["user-agent"]
+    await prisma.securityEvent.create({
+      data: {
+        actorId: user.id,
+        targetId: user.id,
+        eventType: "login_success",
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"],
+      },
     });
 
     const sessionVersion = user.sessionVersion || 1;
-    const accessToken = generateToken.generateAccessToken(user._id, user.role, sessionVersion);
-    const refreshToken = generateToken.generateRefreshToken(user._id, sessionVersion);
+    const accessToken = generateToken.generateAccessToken(user.id, user.role, sessionVersion);
+    const refreshToken = generateToken.generateRefreshToken(user.id, sessionVersion);
 
     res.cookie("jwt_refresh", refreshToken, {
       httpOnly: true,
@@ -199,7 +234,7 @@ const loginUser = async (req, res) => {
       success: true,
       token: accessToken,
       user: {
-        id: user._id,
+        id: user.id,
         name: user.name,
         email: user.email,
         phone: user.phone,
@@ -209,7 +244,7 @@ const loginUser = async (req, res) => {
         profilePic: user.profilePic,
         mustChangePassword: user.mustChangePassword,
         dateOfBirth: user.dateOfBirth,
-        bloodGroup: user.bloodGroup
+        bloodGroup: user.bloodGroup,
       },
     });
   } catch (error) {
@@ -222,18 +257,33 @@ const loginUser = async (req, res) => {
 // @access  Private
 const getUserProfile = async (req, res) => {
   try {
-    const user = await User.findById(req.user._id).select("-password");
+    const user = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        address: true,
+        role: true,
+        status: true,
+        profilePic: true,
+        dateOfBirth: true,
+        bloodGroup: true,
+      },
+    });
 
     if (user) {
       let hasTempAccess = false;
       if (user.role === "teacher") {
-        const TemporaryPrincipalAccess = require("../models/TemporaryPrincipalAccess");
         const now = new Date();
-        const activeAccess = await TemporaryPrincipalAccess.findOne({
-          teacherId: user._id,
-          status: "Active",
-          startAt: { $lte: now },
-          expiresAt: { $gt: now }
+        const activeAccess = await prisma.temporaryPrincipalAccess.findFirst({
+          where: {
+            teacherId: user.id,
+            status: "Active",
+            startAt: { lte: now },
+            expiresAt: { gt: now },
+          },
         });
         if (activeAccess) hasTempAccess = true;
       }
@@ -241,7 +291,7 @@ const getUserProfile = async (req, res) => {
       res.json({
         success: true,
         user: {
-          id: user._id,
+          id: user.id,
           name: user.name,
           email: user.email,
           phone: user.phone,
@@ -251,7 +301,7 @@ const getUserProfile = async (req, res) => {
           profilePic: user.profilePic,
           dateOfBirth: user.dateOfBirth,
           bloodGroup: user.bloodGroup,
-          tempPrincipalAccess: hasTempAccess
+          tempPrincipalAccess: hasTempAccess,
         },
       });
     } else {
@@ -281,13 +331,13 @@ const logoutUser = async (req, res) => {
 const changePassword = async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
-    const user = await User.findById(req.user._id);
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
 
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    const isMatch = await user.matchPassword(currentPassword);
+    const isMatch = await bcrypt.compare(currentPassword, user.password);
     if (!isMatch) {
       return res.status(401).json({ success: false, message: "Incorrect current password" });
     }
@@ -300,22 +350,31 @@ const changePassword = async (req, res) => {
       return res.status(400).json({ success: false, message: "Password cannot be your name or Student ID." });
     }
 
-    user.password = newPassword;
-    user.mustChangePassword = false;
-    user.sessionVersion = (user.sessionVersion || 1) + 1;
-    await user.save();
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(newPassword, salt);
+    const nextSessionVersion = (user.sessionVersion || 1) + 1;
 
-    const SecurityEvent = require("../models/SecurityEvent");
-    await SecurityEvent.create({
-      actorId: user._id,
-      targetId: user._id,
-      eventType: "password_change",
-      ipAddress: req.ip,
-      userAgent: req.headers["user-agent"]
+    const updatedUser = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        password: hashedPassword,
+        mustChangePassword: false,
+        sessionVersion: nextSessionVersion,
+      },
     });
 
-    const accessToken = generateToken.generateAccessToken(user._id, user.role, user.sessionVersion);
-    const refreshToken = generateToken.generateRefreshToken(user._id, user.sessionVersion);
+    await prisma.securityEvent.create({
+      data: {
+        actorId: user.id,
+        targetId: user.id,
+        eventType: "password_change",
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"],
+      },
+    });
+
+    const accessToken = generateToken.generateAccessToken(updatedUser.id, updatedUser.role, updatedUser.sessionVersion);
+    const refreshToken = generateToken.generateRefreshToken(updatedUser.id, updatedUser.sessionVersion);
 
     res.cookie("jwt_refresh", refreshToken, {
       httpOnly: true,
@@ -329,12 +388,12 @@ const changePassword = async (req, res) => {
       message: "Password changed successfully",
       token: accessToken,
       user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        mustChangePassword: user.mustChangePassword
-      }
+        id: updatedUser.id,
+        name: updatedUser.name,
+        email: updatedUser.email,
+        role: updatedUser.role,
+        mustChangePassword: updatedUser.mustChangePassword,
+      },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -351,9 +410,8 @@ const refreshToken = async (req, res) => {
       return res.status(401).json({ success: false, message: "No refresh token provided" });
     }
 
-    const jwt = require("jsonwebtoken");
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.userId);
+    const user = await prisma.user.findUnique({ where: { id: decoded.userId } });
 
     if (!user) {
       return res.status(401).json({ success: false, message: "User not found" });
@@ -369,8 +427,8 @@ const refreshToken = async (req, res) => {
       return res.status(401).json({ success: false, message: "Session expired or revoked" });
     }
 
-    const newAccessToken = generateToken.generateAccessToken(user._id, user.role, userSessionVersion);
-    const newRefreshToken = generateToken.generateRefreshToken(user._id, userSessionVersion);
+    const newAccessToken = generateToken.generateAccessToken(user.id, user.role, userSessionVersion);
+    const newRefreshToken = generateToken.generateRefreshToken(user.id, userSessionVersion);
 
     res.cookie("jwt_refresh", newRefreshToken, {
       httpOnly: true,
@@ -383,7 +441,7 @@ const refreshToken = async (req, res) => {
       success: true,
       token: newAccessToken,
       user: {
-        id: user._id,
+        id: user.id,
         name: user.name,
         email: user.email,
         phone: user.phone,
@@ -392,7 +450,7 @@ const refreshToken = async (req, res) => {
         status: user.status,
         profilePic: user.profilePic,
         mustChangePassword: user.mustChangePassword,
-      }
+      },
     });
   } catch (error) {
     res.cookie("jwt_refresh", "", {

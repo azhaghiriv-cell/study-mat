@@ -1,19 +1,7 @@
-const mongoose = require("mongoose");
-const ClassSession = require("../models/ClassSession");
-const Timetable = require("../models/Timetable");
-const Class = require("../models/Class");
-const Attendance = require("../models/Attendance");
-const AttendanceSession = require("../models/AttendanceSession");
-const Homework = require("../models/Homework");
-const SyllabusChapter = require("../models/SyllabusChapter");
-const TeacherAssignment = require("../models/TeacherAssignment");
+const { prisma } = require("../config/prisma");
 
 // Helper to determine if a period is morning or afternoon for summary
 const determineSessionSummary = (periodTime, periodNumber) => {
-  // Simple heuristic: if period starts before 12:00, it's morning.
-  // Otherwise afternoon. We only trigger this for the FIRST morning period or FIRST afternoon period
-  // but to be safe we can just use time.
-  // Assuming periodTime is "HH:MM"
   if (!periodTime) return null;
   const hour = parseInt(periodTime.split(":")[0]);
   if (hour < 12) return "MORNING";
@@ -25,49 +13,46 @@ const determineSessionSummary = (periodTime, periodNumber) => {
 // @access  Private (Teacher)
 const getTeacherClasses = async (req, res) => {
   try {
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
 
-    // A teacher can see classes they are class teacher of
-    const classTeacherClasses = await Class.find({ teacherId, status: "active" });
+    const assignments = await prisma.teacherAssignment.findMany({
+      where: { teacherId },
+      include: { standard: true, section: true },
+    });
 
-    // Plus classes they are assigned to via TeacherAssignment
-    const assignments = await TeacherAssignment.find({ teacherId }).populate("standardId").populate("sectionId");
-    
-    // We also need classes where they appear in Timetable as subjectTeacherId
-    // But returning all active classes they are involved in is enough.
     const standardSectionMap = {};
-    assignments.forEach(a => {
-      if (a.standardId && a.sectionId) {
-        standardSectionMap[`${a.standardId._id.toString()}-${a.sectionId._id.toString()}`] = true;
+    assignments.forEach((a) => {
+      if (a.standard && a.section) {
+        standardSectionMap[`${a.standard.id}-${a.section.id}`] = true;
+        standardSectionMap[`${a.standard.name}-${a.section.name}`] = true;
       }
     });
 
-    const allActiveClasses = await Class.find({ status: "active" });
-    
+    const allActiveClasses = await prisma.class.findMany({ where: { status: "active" } });
+
     const accessibleClasses = [];
-    allActiveClasses.forEach(c => {
-      const isClassTeacher = c.teacherId?.toString() === teacherId.toString();
+    allActiveClasses.forEach((c) => {
+      const isClassTeacher = c.teacherId === teacherId;
       let isSubjectTeacher = false;
       if (c.standardId && c.sectionId) {
-        isSubjectTeacher = standardSectionMap[`${c.standardId.toString()}-${c.sectionId.toString()}`] === true;
+        isSubjectTeacher = standardSectionMap[`${c.standardId}-${c.sectionId}`] === true;
       } else {
-        isSubjectTeacher = standardSectionMap[`${c.standard}-${c.section}`] === true; // legacy fallback
+        isSubjectTeacher = standardSectionMap[`${c.standard}-${c.section}`] === true;
       }
-      
+
       if (isClassTeacher || isSubjectTeacher) {
         accessibleClasses.push(c);
       }
     });
 
-    // Remove duplicates
     const uniqueClassesMap = new Map();
-    accessibleClasses.forEach(c => uniqueClassesMap.set(c._id.toString(), c));
+    accessibleClasses.forEach((c) => uniqueClassesMap.set(c.id, c));
 
-    // Wait, let's also check timetables directly
-    const timetables = await Timetable.find({ "periods.subjectTeacherId": teacherId }).populate("classId");
-    timetables.forEach(t => {
-      if (t.classId && t.classId.status === "active") {
-        uniqueClassesMap.set(t.classId._id.toString(), t.classId);
+    const allTimetables = await prisma.timetable.findMany({ include: { class: true } });
+    allTimetables.forEach((t) => {
+      const hasTeacher = Array.isArray(t.periods) && t.periods.some((p) => p.subjectTeacherId === teacherId);
+      if (hasTeacher && t.class && t.class.status === "active") {
+        uniqueClassesMap.set(t.class.id, t.class);
       }
     });
 
@@ -91,77 +76,84 @@ const getTimetableForSession = async (req, res) => {
       return res.status(400).json({ success: false, message: "Date is required" });
     }
 
-    const dayOfWeek = new Date(date).toLocaleDateString('en-US', { weekday: 'long' });
+    const dayOfWeek = new Date(date).toLocaleDateString("en-US", { weekday: "long" });
 
-    const timetable = await Timetable.findOne({ classId })
-      .populate('periods.subjectTeacherId', 'name');
+    const timetable = await prisma.timetable.findFirst({ where: { classId } });
 
     if (!timetable) {
       return res.json({ success: true, data: [], message: "No timetable found" });
     }
 
-    // Filter periods for the given day
-    const dayPeriods = timetable.periods.filter(p => p.day === dayOfWeek && p.type === 'regular');
+    const rawPeriods = Array.isArray(timetable.periods) ? timetable.periods : [];
+    const dayPeriodsRaw = rawPeriods.filter((p) => p.day === dayOfWeek && p.type === "regular");
 
-    // Get existing class sessions for this date and class
-    const sessions = await ClassSession.find({ classId, date });
+    // Enrich subjectTeacherId with { _id, id, name }
+    const teacherIds = [...new Set(dayPeriodsRaw.map((p) => p.subjectTeacherId).filter(Boolean))];
+    const teachers = teacherIds.length
+      ? await prisma.user.findMany({ where: { id: { in: teacherIds } }, select: { id: true, name: true } })
+      : [];
+    const teacherMap = new Map(teachers.map((t) => [t.id, { ...t, _id: t.id }]));
+    const dayPeriods = dayPeriodsRaw.map((p) => ({
+      ...p,
+      subjectTeacherId: p.subjectTeacherId && teacherMap.has(p.subjectTeacherId) ? teacherMap.get(p.subjectTeacherId) : p.subjectTeacherId,
+    }));
+
+    const sessions = await prisma.classSession.findMany({ where: { classId, date } });
     const sessionMap = {};
-    sessions.forEach(s => {
+    sessions.forEach((s) => {
       sessionMap[s.periodNumber] = s;
     });
 
-    // Get teacher assignments for fallback authorization
-    const teacherId = req.user._id;
-    const assignments = await TeacherAssignment.find({ teacherId }).populate('standardId sectionId');
-    const classDoc = await Class.findById(classId);
+    const teacherId = req.user.id;
+    const assignments = await prisma.teacherAssignment.findMany({
+      where: { teacherId },
+      include: { standard: true, section: true },
+    });
+    const classDoc = await prisma.class.findUnique({ where: { id: classId } });
 
-    // Get substitute assignments for this date
-    const SubstituteAssignment = require("../models/SubstituteAssignment");
-    const subAssignments = await SubstituteAssignment.find({
-      timetableId: timetable._id,
-      date,
-      status: { $in: ["ASSIGNED", "COMPLETED"] }
+    const subAssignments = await prisma.substituteAssignment.findMany({
+      where: {
+        timetableId: timetable.id,
+        date,
+        status: { in: ["ASSIGNED", "COMPLETED"] },
+      },
     });
     const subMap = {};
-    subAssignments.forEach(s => {
+    subAssignments.forEach((s) => {
       subMap[s.periodNumber] = s;
     });
 
-    // Check if the current user is on leave for this date
-    const TeacherAttendance = require("../models/TeacherAttendance");
     const todayStr = new Date(date);
-    todayStr.setHours(0,0,0,0);
-    const myLeave = await TeacherAttendance.findOne({
-      teacherId,
-      date: todayStr,
-      status: { $in: ["leave", "absent"] }
+    todayStr.setHours(0, 0, 0, 0);
+    const myLeave = await prisma.teacherAttendance.findFirst({
+      where: {
+        teacherId,
+        date: todayStr,
+        status: { in: ["leave", "absent"] },
+      },
     });
     const iAmOnLeave = !!myLeave;
 
-    // Merge status
-    const result = dayPeriods.map(p => {
+    const result = dayPeriods.map((p) => {
       const session = sessionMap[p.periodNumber];
       const subAssignment = subMap[p.periodNumber];
-      
+
       let isMyPeriod = false;
       let isOnLeave = false;
       let isSubstitute = false;
-      let originalTeacher = p.subjectTeacherId;
-      
-      // Original logic
-      if (p.subjectTeacherId && p.subjectTeacherId._id && p.subjectTeacherId._id.toString() === teacherId.toString()) {
+
+      if (p.subjectTeacherId && p.subjectTeacherId.id && p.subjectTeacherId.id === teacherId) {
         isMyPeriod = true;
       }
 
-      // Fallback: Check TeacherAssignment
       if (!isMyPeriod && classDoc) {
-        for (let a of assignments) {
-          if (a.standardId && a.sectionId) {
-            const aClassName = `${a.standardId.name} - ${a.sectionId.name}`;
+        for (const a of assignments) {
+          if (a.standard && a.section) {
+            const aClassName = `${a.standard.name} - ${a.section.name}`;
             if (aClassName === classDoc.className) {
               if (
-                (a.subjectId && p.subjectId && a.subjectId.toString() === p.subjectId.toString()) ||
-                (a.subject && p.subject && a.subject.toLowerCase() === p.subject.toLowerCase()) || 
+                (a.subjectId && p.subjectId && a.subjectId === p.subjectId) ||
+                (a.subject && p.subject && a.subject.toLowerCase() === p.subject.toLowerCase()) ||
                 a.isClassTeacher
               ) {
                 isMyPeriod = true;
@@ -172,31 +164,26 @@ const getTimetableForSession = async (req, res) => {
         }
       }
 
-      // Substitute Overrides
       if (subAssignment) {
-        if (subAssignment.originalTeacherId.toString() === teacherId.toString()) {
-          // I am the original teacher, but a substitute is assigned (or I am on leave)
+        if (subAssignment.originalTeacherId === teacherId) {
           isOnLeave = true;
-          isMyPeriod = false; // Cannot start session
-        } else if (subAssignment.substituteTeacherId.toString() === teacherId.toString()) {
-          // I am the substitute teacher
+          isMyPeriod = false;
+        } else if (subAssignment.substituteTeacherId === teacherId) {
           isMyPeriod = true;
           isSubstitute = true;
         } else {
-          // Someone else's period, and someone else is substitute
           isMyPeriod = false;
         }
       } else if (isMyPeriod && iAmOnLeave) {
-        // I am the original teacher, on leave, but no substitute assigned yet
         isOnLeave = true;
         isMyPeriod = false;
       }
 
       return {
-        timetableId: timetable._id,
+        timetableId: timetable.id,
         period: p,
         sessionStatus: session ? session.sessionStatus : "NOT_STARTED",
-        sessionId: session ? session._id : null,
+        sessionId: session ? session.id : null,
         isMyPeriod,
         isOnLeave,
         isSubstitute,
@@ -217,31 +204,34 @@ const getTimetableForSession = async (req, res) => {
 const initializeSession = async (req, res) => {
   try {
     const { classId, timetableId, periodNumber, date } = req.body;
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
 
-    // Validate timetable and period
-    const timetable = await Timetable.findById(timetableId);
+    const timetable = await prisma.timetable.findUnique({ where: { id: timetableId } });
     if (!timetable) return res.status(404).json({ success: false, message: "Timetable not found" });
 
-    const period = timetable.periods.find(p => p.periodNumber === periodNumber && p.type === 'regular');
+    const periods = Array.isArray(timetable.periods) ? timetable.periods : [];
+    const period = periods.find((p) => p.periodNumber === periodNumber && p.type === "regular");
     if (!period) return res.status(404).json({ success: false, message: "Period not found" });
 
     let isAuthorized = false;
-    if (period.subjectTeacherId && period.subjectTeacherId.toString() === teacherId.toString()) {
+    if (period.subjectTeacherId && period.subjectTeacherId === teacherId) {
       isAuthorized = true;
     }
 
     if (!isAuthorized) {
-      const assignments = await TeacherAssignment.find({ teacherId }).populate('standardId sectionId');
-      const classDoc = await Class.findById(classId);
+      const assignments = await prisma.teacherAssignment.findMany({
+        where: { teacherId },
+        include: { standard: true, section: true },
+      });
+      const classDoc = await prisma.class.findUnique({ where: { id: classId } });
       if (classDoc) {
-        for (let a of assignments) {
-          if (a.standardId && a.sectionId) {
-            const aClassName = `${a.standardId.name} - ${a.sectionId.name}`;
+        for (const a of assignments) {
+          if (a.standard && a.section) {
+            const aClassName = `${a.standard.name} - ${a.section.name}`;
             if (aClassName === classDoc.className) {
               if (
-                (a.subjectId && period.subjectId && a.subjectId.toString() === period.subjectId.toString()) ||
-                (a.subject && period.subject && a.subject.toLowerCase() === period.subject.toLowerCase()) || 
+                (a.subjectId && period.subjectId && a.subjectId === period.subjectId) ||
+                (a.subject && period.subject && a.subject.toLowerCase() === period.subject.toLowerCase()) ||
                 a.isClassTeacher
               ) {
                 isAuthorized = true;
@@ -253,36 +243,36 @@ const initializeSession = async (req, res) => {
       }
     }
 
-    // Substitute logic
     let isSubstitute = false;
-    let actualTeacherId = req.user._id;
+    const actualTeacherId = req.user.id;
     let originalTeacherId = period.subjectTeacherId || teacherId;
 
-    const SubstituteAssignment = require("../models/SubstituteAssignment");
-    const subAssignment = await SubstituteAssignment.findOne({
-      timetableId,
-      date,
-      periodNumber,
-      status: { $in: ["ASSIGNED", "COMPLETED"] }
+    const subAssignment = await prisma.substituteAssignment.findFirst({
+      where: {
+        timetableId,
+        date,
+        periodNumber,
+        status: { in: ["ASSIGNED", "COMPLETED"] },
+      },
     });
 
     if (subAssignment) {
-      if (subAssignment.substituteTeacherId.toString() === teacherId.toString()) {
+      if (subAssignment.substituteTeacherId === teacherId) {
         isAuthorized = true;
         isSubstitute = true;
         originalTeacherId = subAssignment.originalTeacherId;
-      } else if (subAssignment.originalTeacherId.toString() === teacherId.toString()) {
-        isAuthorized = false; // Blocked because a substitute is assigned
+      } else if (subAssignment.originalTeacherId === teacherId) {
+        isAuthorized = false;
       }
     } else if (isAuthorized) {
-      // Check if original teacher is on leave without a substitute
-      const TeacherAttendance = require("../models/TeacherAttendance");
       const todayStr = new Date(date);
-      todayStr.setHours(0,0,0,0);
-      const myLeave = await TeacherAttendance.findOne({
-        teacherId,
-        date: todayStr,
-        status: { $in: ["leave", "absent"] }
+      todayStr.setHours(0, 0, 0, 0);
+      const myLeave = await prisma.teacherAttendance.findFirst({
+        where: {
+          teacherId,
+          date: todayStr,
+          status: { in: ["leave", "absent"] },
+        },
       });
       if (myLeave) {
         return res.status(403).json({ success: false, message: "You are on approved leave for this date and cannot start a session." });
@@ -293,28 +283,40 @@ const initializeSession = async (req, res) => {
       return res.status(403).json({ success: false, message: "You are not authorized to start a session for this period" });
     }
 
-    // Notice we find the session using originalTeacherId to maintain timetable consistency
-    let session = await ClassSession.findOne({ classId, date, periodNumber, teacherId: originalTeacherId });
+    let session = await prisma.classSession.findUnique({
+      where: {
+        date_classId_periodNumber_teacherId: {
+          date,
+          classId,
+          periodNumber,
+          teacherId: originalTeacherId,
+        },
+      },
+    });
+
     if (!session) {
-      session = await ClassSession.create({
-        date,
-        classId,
-        timetableId,
-        periodNumber,
-        subject: period.subject,
-        teacherId: originalTeacherId,
-        actualTeacherId,
-        isSubstitute,
-        substituteAssignmentId: isSubstitute ? subAssignment._id : null,
-        sessionStatus: "NOT_STARTED"
+      session = await prisma.classSession.create({
+        data: {
+          date,
+          classId,
+          timetableId,
+          periodNumber,
+          subject: period.subject || "",
+          teacherId: originalTeacherId,
+          actualTeacherId,
+          isSubstitute,
+          substituteAssignmentId: isSubstitute ? subAssignment.id : null,
+          sessionStatus: "NOT_STARTED",
+        },
       });
     }
 
     res.json({ success: true, data: session });
   } catch (error) {
-    if (error.code === 11000) {
-      // Handle race condition
-      const session = await ClassSession.findOne({ classId: req.body.classId, date: req.body.date, periodNumber: req.body.periodNumber });
+    if (error.code === "P2002") {
+      const session = await prisma.classSession.findFirst({
+        where: { classId: req.body.classId, date: req.body.date, periodNumber: req.body.periodNumber },
+      });
       return res.json({ success: true, data: session });
     }
     res.status(500).json({ success: false, message: error.message });
@@ -326,15 +328,47 @@ const initializeSession = async (req, res) => {
 // @access  Private
 const getSessionById = async (req, res) => {
   try {
-    const session = await ClassSession.findById(req.params.sessionId)
-      .populate("classId", "className standard section")
-      .populate("teacherId", "name email profilePic")
-      .populate("attendance.studentId", "name email profilePic rollNumber")
-      .populate("homeworkId");
+    const session = await prisma.classSession.findUnique({
+      where: { id: req.params.sessionId },
+      include: {
+        class: { select: { id: true, className: true, standard: true, section: true } },
+        teacher: { select: { id: true, name: true, email: true, profilePic: true } },
+        homework: true,
+      },
+    });
 
     if (!session) return res.status(404).json({ success: false, message: "Session not found" });
 
-    res.json({ success: true, data: session });
+    let enrichedAttendance = session.attendance;
+    if (Array.isArray(session.attendance) && session.attendance.length > 0) {
+      const studentIds = session.attendance
+        .map((a) => (typeof a.studentId === "string" ? a.studentId : a.studentId?.id || a.studentId?._id))
+        .filter(Boolean);
+      const students = studentIds.length
+        ? await prisma.user.findMany({
+            where: { id: { in: studentIds } },
+            select: { id: true, name: true, email: true, profilePic: true, studentId: true },
+          })
+        : [];
+      const sMap = new Map(students.map((s) => [s.id, { ...s, _id: s.id }]));
+      enrichedAttendance = session.attendance.map((a) => {
+        const sid = typeof a.studentId === "string" ? a.studentId : a.studentId?.id || a.studentId?._id;
+        return {
+          ...a,
+          studentId: sMap.get(sid) || a.studentId,
+        };
+      });
+    }
+
+    const formatted = {
+      ...session,
+      attendance: enrichedAttendance,
+      classId: session.class ? { ...session.class, _id: session.class.id } : session.classId,
+      teacherId: session.teacher ? { ...session.teacher, _id: session.teacher.id } : session.teacherId,
+      homeworkId: session.homework ? { ...session.homework, _id: session.homework.id } : session.homeworkId,
+    };
+
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -346,65 +380,91 @@ const getSessionById = async (req, res) => {
 const saveSessionAttendance = async (req, res) => {
   try {
     const { attendance } = req.body;
-    const session = await ClassSession.findById(req.params.sessionId).populate("timetableId");
+    const session = await prisma.classSession.findUnique({
+      where: { id: req.params.sessionId },
+      include: { timetable: true },
+    });
 
     if (!session) return res.status(404).json({ success: false, message: "Session not found" });
-    const isAuthorized = session.teacherId.toString() === req.user._id.toString() || 
-                         (session.isSubstitute && session.actualTeacherId?.toString() === req.user._id.toString());
+    const isAuthorized =
+      session.teacherId === req.user.id ||
+      (session.isSubstitute && session.actualTeacherId === req.user.id);
     if (!isAuthorized) return res.status(403).json({ success: false, message: "Unauthorized" });
 
-    session.attendance = attendance;
-    
-    if (session.sessionStatus === "NOT_STARTED") {
-      session.sessionStatus = "ATTENDANCE_COMPLETED";
-    }
-    await session.save();
+    const newStatus = session.sessionStatus === "NOT_STARTED" ? "ATTENDANCE_COMPLETED" : session.sessionStatus;
 
-    // -- Generate Morning/Afternoon Summary transparently --
-    const period = session.timetableId.periods.find(p => p.periodNumber === session.periodNumber);
+    const updatedSession = await prisma.classSession.update({
+      where: { id: session.id },
+      data: {
+        attendance,
+        sessionStatus: newStatus,
+      },
+    });
+
+    const periods = Array.isArray(session.timetable?.periods) ? session.timetable.periods : [];
+    const period = periods.find((p) => p.periodNumber === session.periodNumber);
     const timeSession = determineSessionSummary(period?.startTime, session.periodNumber);
-    
-    // We only create an AttendanceSession if it doesn't already exist for this class/date/timeSession
-    // This allows the first period of the morning/afternoon to establish the summary
+
     if (timeSession) {
-      const existingSummary = await AttendanceSession.findOne({
-        classId: session.classId,
-        attendanceDate: session.date,
-        session: timeSession
+      const existingSummary = await prisma.attendanceSession.findUnique({
+        where: {
+          classId_attendanceDate_session: {
+            classId: session.classId,
+            attendanceDate: session.date,
+            session: timeSession,
+          },
+        },
       });
 
       if (!existingSummary) {
-        // Create the summary
-        await AttendanceSession.create({
-          classId: session.classId,
-          attendanceDate: session.date,
-          session: timeSession,
-          submittedBy: req.user._id,
-          records: attendance.map(a => ({ studentId: a.studentId, status: a.status }))
+        await prisma.attendanceSession.create({
+          data: {
+            classId: session.classId,
+            attendanceDate: session.date,
+            session: timeSession,
+            submittedBy: req.user.id,
+            records: attendance.map((a) => ({ studentId: a.studentId, status: a.status })),
+          },
         });
 
-        // Sync to Daily Attendance collection for dashboard compatibility
-        const attendanceOps = attendance.map(item => ({
-          updateOne: {
-            filter: { studentId: item.studentId, classId: session.classId, date: new Date(session.date).setHours(0,0,0,0), session: timeSession },
-            update: {
-              $set: {
-                status: item.status,
-                markedBy: req.user._id,
-                markedAt: Date.now()
-              }
-            },
-            upsert: true
-          }
-        }));
+        const attDate = new Date(session.date);
+        attDate.setHours(0, 0, 0, 0);
+        const now = new Date();
 
-        if (attendanceOps.length > 0) {
-          await Attendance.bulkWrite(attendanceOps);
+        if (attendance.length > 0) {
+          await Promise.all(
+            attendance.map((item) =>
+              prisma.attendance.upsert({
+                where: {
+                  studentId_classId_date_session: {
+                    studentId: item.studentId,
+                    classId: session.classId,
+                    date: attDate,
+                    session: timeSession,
+                  },
+                },
+                update: {
+                  status: item.status,
+                  markedBy: req.user.id,
+                  markedAt: now,
+                },
+                create: {
+                  studentId: item.studentId,
+                  classId: session.classId,
+                  date: attDate,
+                  session: timeSession,
+                  status: item.status,
+                  markedBy: req.user.id,
+                  markedAt: now,
+                },
+              })
+            )
+          );
         }
       }
     }
 
-    res.json({ success: true, message: "Attendance saved", data: session });
+    res.json({ success: true, message: "Attendance saved", data: updatedSession });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -416,26 +476,30 @@ const saveSessionAttendance = async (req, res) => {
 const saveClassRecord = async (req, res) => {
   try {
     const { chapterId, chapter, topic, classRecord, lessonStatus } = req.body;
-    const session = await ClassSession.findById(req.params.sessionId);
+    const session = await prisma.classSession.findUnique({ where: { id: req.params.sessionId } });
 
     if (!session) return res.status(404).json({ success: false, message: "Session not found" });
-    const isAuthorized = session.teacherId.toString() === req.user._id.toString() || 
-                         (session.isSubstitute && session.actualTeacherId?.toString() === req.user._id.toString());
+    const isAuthorized =
+      session.teacherId === req.user.id ||
+      (session.isSubstitute && session.actualTeacherId === req.user.id);
     if (!isAuthorized) return res.status(403).json({ success: false, message: "Unauthorized" });
 
-    session.chapterId = chapterId || session.chapterId;
-    session.chapter = chapter !== undefined ? chapter : session.chapter;
-    session.topic = topic !== undefined ? topic : session.topic;
-    session.classRecord = classRecord !== undefined ? classRecord : session.classRecord;
-    session.lessonStatus = lessonStatus || session.lessonStatus;
+    const newStatus =
+      session.sessionStatus === "ATTENDANCE_COMPLETED" ? "CLASS_RECORD_COMPLETED" : session.sessionStatus;
 
-    if (session.sessionStatus === "ATTENDANCE_COMPLETED") {
-      session.sessionStatus = "CLASS_RECORD_COMPLETED";
-    }
+    const updated = await prisma.classSession.update({
+      where: { id: session.id },
+      data: {
+        chapterId: chapterId || session.chapterId,
+        chapter: chapter !== undefined ? chapter : session.chapter,
+        topic: topic !== undefined ? topic : session.topic,
+        classRecord: classRecord !== undefined ? classRecord : session.classRecord,
+        lessonStatus: lessonStatus || session.lessonStatus,
+        sessionStatus: newStatus,
+      },
+    });
 
-    await session.save();
-
-    res.json({ success: true, message: "Class record saved", data: session });
+    res.json({ success: true, message: "Class record saved", data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -447,25 +511,31 @@ const saveClassRecord = async (req, res) => {
 const saveLessonLog = async (req, res) => {
   try {
     const { lessonLog, pagesCovered, teachingMethod, teacherNotes } = req.body;
-    const session = await ClassSession.findById(req.params.sessionId);
+    const session = await prisma.classSession.findUnique({ where: { id: req.params.sessionId } });
 
     if (!session) return res.status(404).json({ success: false, message: "Session not found" });
-    const isAuthorized = session.teacherId.toString() === req.user._id.toString() || 
-                         (session.isSubstitute && session.actualTeacherId?.toString() === req.user._id.toString());
+    const isAuthorized =
+      session.teacherId === req.user.id ||
+      (session.isSubstitute && session.actualTeacherId === req.user.id);
     if (!isAuthorized) return res.status(403).json({ success: false, message: "Unauthorized" });
 
-    session.lessonLog = lessonLog !== undefined ? lessonLog : session.lessonLog;
-    session.pagesCovered = pagesCovered !== undefined ? pagesCovered : session.pagesCovered;
-    session.teachingMethod = teachingMethod || session.teachingMethod;
-    session.teacherNotes = teacherNotes !== undefined ? teacherNotes : session.teacherNotes;
+    const newStatus =
+      session.sessionStatus === "CLASS_RECORD_COMPLETED" || session.sessionStatus === "ATTENDANCE_COMPLETED"
+        ? "LESSON_LOG_COMPLETED"
+        : session.sessionStatus;
 
-    if (session.sessionStatus === "CLASS_RECORD_COMPLETED" || session.sessionStatus === "ATTENDANCE_COMPLETED") {
-      session.sessionStatus = "LESSON_LOG_COMPLETED";
-    }
+    const updated = await prisma.classSession.update({
+      where: { id: session.id },
+      data: {
+        lessonLog: lessonLog !== undefined ? lessonLog : session.lessonLog,
+        pagesCovered: pagesCovered !== undefined ? pagesCovered : session.pagesCovered,
+        teachingMethod: teachingMethod || session.teachingMethod,
+        teacherNotes: teacherNotes !== undefined ? teacherNotes : session.teacherNotes,
+        sessionStatus: newStatus,
+      },
+    });
 
-    await session.save();
-
-    res.json({ success: true, message: "Lesson log saved", data: session });
+    res.json({ success: true, message: "Lesson log saved", data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -477,58 +547,52 @@ const saveLessonLog = async (req, res) => {
 const saveHomework = async (req, res) => {
   try {
     const { title, description, dueDate, priority, attachments } = req.body;
-    const session = await ClassSession.findById(req.params.sessionId);
+    const session = await prisma.classSession.findUnique({ where: { id: req.params.sessionId } });
 
     if (!session) return res.status(404).json({ success: false, message: "Session not found" });
-    
-    const isAuthorized = session.teacherId.toString() === req.user._id.toString() || 
-                         (session.isSubstitute && session.actualTeacherId?.toString() === req.user._id.toString());
+
+    const isAuthorized =
+      session.teacherId === req.user.id ||
+      (session.isSubstitute && session.actualTeacherId === req.user.id);
     if (!isAuthorized) return res.status(403).json({ success: false, message: "Unauthorized" });
 
-    // Integrate with existing Homework model
-    const subjectRecord = await Timetable.findById(session.timetableId);
-    let subjectId = null;
-    
-    // Find subject ID based on the subject string (or we can just skip if subjectId is required by Homework model and we can't find it easily)
-    // Homework model requires subjectId. Let's try to find it.
-    const Subject = require("../models/Subject");
-    const subjectDoc = await Subject.findOne({ name: session.subject });
-    
+    let subjectDoc = await prisma.subject.findUnique({ where: { name: session.subject } });
     if (!subjectDoc) {
-      // If subject doesn't exist, we might fail Homework creation.
-      // We will create a dummy subject or require frontend to send it.
-      // To keep it simple, we use a fallback if possible, but actually we can create one if missing
+      const code = session.subject.substring(0, 3).toUpperCase();
+      subjectDoc = await prisma.subject.create({
+        data: { name: session.subject, code },
+      });
     }
 
-    let actualSubjectId = subjectDoc ? subjectDoc._id : null;
-    if (!actualSubjectId) {
-      // Try to get any subject ID for this class just to satisfy the constraint, 
-      // or create one.
-      const newSub = await Subject.create({ name: session.subject, code: session.subject.substring(0, 3).toUpperCase() });
-      actualSubjectId = newSub._id;
-    }
-
-    const homework = await Homework.create({
-      title: title || `Homework for ${session.subject}`,
-      description,
-      classId: session.classId,
-      subjectId: actualSubjectId,
-      teacherId: req.user._id,
-      dueDate,
-      priority: priority || "normal",
-      attachments: attachments || [],
-      status: "published",
-      publishedAt: Date.now()
+    const homework = await prisma.homework.create({
+      data: {
+        title: title || `Homework for ${session.subject}`,
+        description,
+        classId: session.classId,
+        subjectId: subjectDoc.id,
+        teacherId: req.user.id,
+        dueDate: new Date(dueDate),
+        priority: priority || "normal",
+        attachments: attachments || [],
+        status: "published",
+        publishedAt: new Date(),
+      },
     });
 
-    session.homeworkId = homework._id;
-    if (session.sessionStatus === "LESSON_LOG_COMPLETED" || session.sessionStatus === "CLASS_RECORD_COMPLETED") {
-      session.sessionStatus = "HOMEWORK_COMPLETED";
-    }
+    const newStatus =
+      session.sessionStatus === "LESSON_LOG_COMPLETED" || session.sessionStatus === "CLASS_RECORD_COMPLETED"
+        ? "HOMEWORK_COMPLETED"
+        : session.sessionStatus;
 
-    await session.save();
+    const updated = await prisma.classSession.update({
+      where: { id: session.id },
+      data: {
+        homeworkId: homework.id,
+        sessionStatus: newStatus,
+      },
+    });
 
-    res.json({ success: true, message: "Homework assigned", data: session });
+    res.json({ success: true, message: "Homework assigned", data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -539,25 +603,31 @@ const saveHomework = async (req, res) => {
 // @access  Private (Teacher)
 const completeSession = async (req, res) => {
   try {
-    const session = await ClassSession.findById(req.params.sessionId);
+    const session = await prisma.classSession.findUnique({ where: { id: req.params.sessionId } });
 
     if (!session) return res.status(404).json({ success: false, message: "Session not found" });
-    
-    const isAuthorized = session.teacherId.toString() === req.user._id.toString() || 
-                         (session.isSubstitute && session.actualTeacherId?.toString() === req.user._id.toString());
+
+    const isAuthorized =
+      session.teacherId === req.user.id ||
+      (session.isSubstitute && session.actualTeacherId === req.user.id);
     if (!isAuthorized) return res.status(403).json({ success: false, message: "Unauthorized" });
 
-    session.sessionStatus = "COMPLETED";
-    session.completedAt = Date.now();
-
-    await session.save();
+    const updated = await prisma.classSession.update({
+      where: { id: session.id },
+      data: {
+        sessionStatus: "COMPLETED",
+        completedAt: new Date(),
+      },
+    });
 
     if (session.isSubstitute && session.substituteAssignmentId) {
-      const SubstituteAssignment = require("../models/SubstituteAssignment");
-      await SubstituteAssignment.findByIdAndUpdate(session.substituteAssignmentId, { status: "COMPLETED" });
+      await prisma.substituteAssignment.update({
+        where: { id: session.substituteAssignmentId },
+        data: { status: "COMPLETED" },
+      });
     }
 
-    res.json({ success: true, message: "Session completed", data: session });
+    res.json({ success: true, message: "Session completed", data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -569,20 +639,33 @@ const completeSession = async (req, res) => {
 const getMonitoringData = async (req, res) => {
   try {
     const { date, classId } = req.query;
-    
-    let filter = {};
-    if (date) filter.date = date;
-    if (classId) filter.classId = classId;
-    
-    // We should filter by active sessions for the day
-    const sessions = await ClassSession.find(filter)
-      .populate("classId", "className standard section")
-      .populate("teacherId", "name email")
-      .populate("actualTeacherId", "name email")
-      .populate("substituteAssignmentId")
-      .sort({ periodNumber: 1 });
 
-    res.json({ success: true, data: sessions });
+    const where = {};
+    if (date) where.date = date;
+    if (classId) where.classId = classId;
+
+    const sessions = await prisma.classSession.findMany({
+      where,
+      include: {
+        class: { select: { id: true, className: true, standard: true, section: true } },
+        teacher: { select: { id: true, name: true, email: true } },
+        actualTeacher: { select: { id: true, name: true, email: true } },
+        substituteAssignment: true,
+      },
+      orderBy: { periodNumber: "asc" },
+    });
+
+    const formatted = sessions.map((s) => ({
+      ...s,
+      classId: s.class ? { ...s.class, _id: s.class.id } : s.classId,
+      teacherId: s.teacher ? { ...s.teacher, _id: s.teacher.id } : s.teacherId,
+      actualTeacherId: s.actualTeacher ? { ...s.actualTeacher, _id: s.actualTeacher.id } : s.actualTeacherId,
+      substituteAssignmentId: s.substituteAssignment
+        ? { ...s.substituteAssignment, _id: s.substituteAssignment.id }
+        : s.substituteAssignmentId,
+    }));
+
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -600,53 +683,61 @@ const getParentChildClassSessions = async (req, res) => {
       return res.status(400).json({ success: false, message: "Date is required" });
     }
 
-    // Verify this child belongs to the parent
-    const parent = await require("../models/User").findById(req.user._id);
-    if (!parent || !parent.children || !parent.children.includes(childId)) {
+    const parent = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      include: { children: { select: { id: true } } },
+    });
+    if (!parent || !parent.children.some((c) => c.id === childId)) {
       return res.status(403).json({ success: false, message: "Unauthorized to access this child's data" });
     }
 
-    const child = await require("../models/User").findById(childId);
+    const child = await prisma.user.findUnique({ where: { id: childId } });
     if (!child) {
       return res.status(404).json({ success: false, message: "Child not found" });
     }
 
-    const Class = require("../models/Class");
-    const childClass = await Class.findOne({ students: childId });
+    const childClass = await prisma.class.findFirst({
+      where: { students: { some: { id: childId } } },
+    });
     if (!childClass) {
       return res.status(404).json({ success: false, message: "Child class not found" });
     }
 
-    const sessions = await ClassSession.find({ classId: childClass._id, date })
-      .populate("teacherId", "name profilePic")
-      .populate("subjectId", "name")
-      .populate("homeworkId", "title")
-      .sort({ periodNumber: 1 });
+    const sessions = await prisma.classSession.findMany({
+      where: { classId: childClass.id, date },
+      include: {
+        teacher: { select: { id: true, name: true, profilePic: true } },
+        subjectRef: { select: { id: true, name: true } },
+        homework: { select: { id: true, title: true } },
+      },
+      orderBy: { periodNumber: "asc" },
+    });
 
-    // Map sessions to include only this child's attendance status
-    const result = sessions.map(session => {
+    const result = sessions.map((session) => {
       let studentStatus = "Not Taken";
-      if (session.attendance && session.attendance.length > 0) {
-        const studentRecord = session.attendance.find(a => a.studentId.toString() === childId);
+      const attList = Array.isArray(session.attendance) ? session.attendance : [];
+      if (attList.length > 0) {
+        const studentRecord = attList.find((a) => a.studentId === childId);
         if (studentRecord) {
           studentStatus = studentRecord.status;
         } else {
-          studentStatus = "absent"; // Or some default
+          studentStatus = "absent";
         }
       }
 
       return {
-        _id: session._id,
+        _id: session.id,
+        id: session.id,
         periodNumber: session.periodNumber,
         subject: session.subject,
-        teacher: session.teacherId ? session.teacherId.name : "Unknown",
+        teacher: session.teacher ? session.teacher.name : "Unknown",
         sessionStatus: session.sessionStatus,
         chapter: session.chapter,
         topic: session.topic,
         lessonLog: session.lessonLog,
-        homeworkAssigned: !!session.homeworkId,
-        homeworkTitle: session.homeworkId ? session.homeworkId.title : null,
-        studentStatus
+        homeworkAssigned: !!session.homework,
+        homeworkTitle: session.homework ? session.homework.title : null,
+        studentStatus,
       };
     });
 

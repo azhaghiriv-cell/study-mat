@@ -1,26 +1,24 @@
-const FeeStatus = require("../models/FeeStatus");
-const Class = require("../models/Class");
-const User = require("../models/User");
-const TeacherAssignment = require("../models/TeacherAssignment");
-const AcademicYear = require("../models/AcademicYear");
+const { prisma } = require("../config/prisma");
 
 /**
  * Helper: Check if a teacher has access to a class (class teacher or assigned subject teacher)
  */
 const teacherHasClassAccess = async (teacherId, classDoc) => {
-  // Check if they are the primary class teacher
-  if (classDoc.teacherId && classDoc.teacherId.toString() === teacherId.toString()) {
+  if (classDoc.teacherId && classDoc.teacherId === teacherId) {
     return true;
   }
-  // Check if they are assigned as a subject teacher
-  const assignments = await TeacherAssignment.find({ teacherId })
-    .populate("standardId", "name")
-    .populate("sectionId", "name");
+  const assignments = await prisma.teacherAssignment.findMany({
+    where: { teacherId },
+    include: {
+      standard: { select: { name: true } },
+      section: { select: { name: true } },
+    },
+  });
 
   return assignments.some(
     (a) =>
-      a.standardId?.name === classDoc.standard &&
-      a.sectionId?.name === classDoc.section
+      a.standard?.name === classDoc.standard &&
+      a.section?.name === classDoc.section
   );
 };
 
@@ -28,7 +26,10 @@ const teacherHasClassAccess = async (teacherId, classDoc) => {
  * Helper: Get current academic year or null
  */
 const getCurrentAcademicYear = async () => {
-  return await AcademicYear.findOne({ status: "active" }).sort({ createdAt: -1 });
+  return await prisma.academicYear.findFirst({
+    where: { status: "active" },
+    orderBy: { createdAt: "desc" },
+  });
 };
 
 // @desc    Get fee statuses for all students in a class
@@ -37,45 +38,45 @@ const getCurrentAcademicYear = async () => {
 const getClassFeeStatuses = async (req, res) => {
   try {
     const { classId } = req.params;
-    const classDoc = await Class.findById(classId);
+    const classDoc = await prisma.class.findUnique({
+      where: { id: classId },
+      include: { students: { select: { id: true } } },
+    });
     if (!classDoc) {
       return res.status(404).json({ success: false, message: "Class not found" });
     }
 
-    // Verify teacher access
-    const hasAccess = await teacherHasClassAccess(req.user._id, classDoc);
+    const hasAccess = await teacherHasClassAccess(req.user.id, classDoc);
     if (!hasAccess) {
       return res.status(403).json({ success: false, message: "Access denied. You are not assigned to this class." });
     }
 
     const academicYear = await getCurrentAcademicYear();
-    const query = {
+    const where = {
       classId,
       term: "current",
     };
     if (academicYear) {
-      query.academicYearId = academicYear._id;
+      where.academicYearId = academicYear.id;
     }
 
-    const feeStatuses = await FeeStatus.find(query)
-      .populate("updatedBy", "name")
-      .lean();
+    const feeStatuses = await prisma.feeStatus.findMany({
+      where,
+      include: { updater: { select: { id: true, name: true } } },
+    });
 
-    // Build a map: studentId -> feeStatus
     const statusMap = {};
     feeStatuses.forEach((fs) => {
-      statusMap[fs.studentId.toString()] = {
+      statusMap[fs.studentId] = {
         feeStatus: fs.feeStatus,
         statusUpdatedAt: fs.statusUpdatedAt,
-        updatedBy: fs.updatedBy,
+        updatedBy: fs.updater ? { ...fs.updater, _id: fs.updater.id } : fs.updatedBy,
       };
     });
 
-    // For students without a record, default to pending
     const result = {};
-    (classDoc.students || []).forEach((studentId) => {
-      const sid = studentId.toString();
-      result[sid] = statusMap[sid] || { feeStatus: "pending", statusUpdatedAt: null, updatedBy: null };
+    (classDoc.students || []).forEach((s) => {
+      result[s.id] = statusMap[s.id] || { feeStatus: "pending", statusUpdatedAt: null, updatedBy: null };
     });
 
     res.json({ success: true, data: result });
@@ -92,7 +93,6 @@ const updateStudentFeeStatus = async (req, res) => {
     const { studentId } = req.params;
     const { feeStatus } = req.body;
 
-    // Validate feeStatus value
     if (!feeStatus || !["pending", "completed"].includes(feeStatus)) {
       return res.status(400).json({
         success: false,
@@ -100,14 +100,14 @@ const updateStudentFeeStatus = async (req, res) => {
       });
     }
 
-    // Verify the student exists and is actually a student
-    const student = await User.findById(studentId);
+    const student = await prisma.user.findUnique({ where: { id: studentId } });
     if (!student || student.role !== "student") {
       return res.status(404).json({ success: false, message: "Student not found" });
     }
 
-    // Find the class containing this student
-    const studentClass = await Class.findOne({ students: studentId });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: studentId } } },
+    });
     if (!studentClass) {
       return res.status(404).json({
         success: false,
@@ -115,8 +115,7 @@ const updateStudentFeeStatus = async (req, res) => {
       });
     }
 
-    // Verify the requesting teacher has access to this class
-    const hasAccess = await teacherHasClassAccess(req.user._id, studentClass);
+    const hasAccess = await teacherHasClassAccess(req.user.id, studentClass);
     if (!hasAccess) {
       return res.status(403).json({
         success: false,
@@ -126,30 +125,37 @@ const updateStudentFeeStatus = async (req, res) => {
 
     const academicYear = await getCurrentAcademicYear();
 
-    // Upsert fee status
-    const filter = {
+    const where = {
       studentId,
-      classId: studentClass._id,
+      classId: studentClass.id,
       term: "current",
+      ...(academicYear ? { academicYearId: academicYear.id } : {}),
     };
-    if (academicYear) {
-      filter.academicYearId = academicYear._id;
-    }
 
-    const update = {
-      feeStatus,
-      updatedBy: req.user._id,
-      statusUpdatedAt: new Date(),
-    };
-    if (academicYear) {
-      update.academicYearId = academicYear._id;
+    const existing = await prisma.feeStatus.findFirst({ where });
+    let record;
+    if (existing) {
+      record = await prisma.feeStatus.update({
+        where: { id: existing.id },
+        data: {
+          feeStatus,
+          updatedBy: req.user.id,
+          statusUpdatedAt: new Date(),
+        },
+      });
+    } else {
+      record = await prisma.feeStatus.create({
+        data: {
+          studentId,
+          classId: studentClass.id,
+          term: "current",
+          academicYearId: academicYear ? academicYear.id : null,
+          feeStatus,
+          updatedBy: req.user.id,
+          statusUpdatedAt: new Date(),
+        },
+      });
     }
-
-    const record = await FeeStatus.findOneAndUpdate(
-      filter,
-      { $set: update },
-      { upsert: true, new: true, runValidators: true }
-    );
 
     res.json({
       success: true,
@@ -170,22 +176,24 @@ const updateStudentFeeStatus = async (req, res) => {
 // @access  Private (Student)
 const getMyFeeStatus = async (req, res) => {
   try {
-    const studentClass = await Class.findOne({ students: req.user._id });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: req.user.id } } },
+    });
     if (!studentClass) {
       return res.json({ success: true, data: { feeStatus: "pending" } });
     }
 
     const academicYear = await getCurrentAcademicYear();
-    const query = {
-      studentId: req.user._id,
-      classId: studentClass._id,
+    const where = {
+      studentId: req.user.id,
+      classId: studentClass.id,
       term: "current",
     };
     if (academicYear) {
-      query.academicYearId = academicYear._id;
+      where.academicYearId = academicYear.id;
     }
 
-    const record = await FeeStatus.findOne(query);
+    const record = await prisma.feeStatus.findFirst({ where });
 
     res.json({
       success: true,
@@ -206,31 +214,35 @@ const getChildFeeStatus = async (req, res) => {
   try {
     const { childId } = req.params;
 
-    // Verify parent-child relationship
-    const parent = await User.findById(req.user._id);
-    if (!parent || !parent.children || !parent.children.map((id) => id.toString()).includes(childId)) {
+    const parent = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      include: { children: { select: { id: true } } },
+    });
+    if (!parent || !parent.children.some((c) => c.id === childId)) {
       return res.status(403).json({
         success: false,
         message: "Access denied. This student is not linked to your account.",
       });
     }
 
-    const studentClass = await Class.findOne({ students: childId });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: childId } } },
+    });
     if (!studentClass) {
       return res.json({ success: true, data: { feeStatus: "pending" } });
     }
 
     const academicYear = await getCurrentAcademicYear();
-    const query = {
+    const where = {
       studentId: childId,
-      classId: studentClass._id,
+      classId: studentClass.id,
       term: "current",
     };
     if (academicYear) {
-      query.academicYearId = academicYear._id;
+      where.academicYearId = academicYear.id;
     }
 
-    const record = await FeeStatus.findOne(query);
+    const record = await prisma.feeStatus.findFirst({ where });
 
     res.json({
       success: true,
@@ -250,7 +262,10 @@ const getChildFeeStatus = async (req, res) => {
 // @access  Private (Parent)
 const getMyChildrenFeeStatuses = async (req, res) => {
   try {
-    const parent = await User.findById(req.user._id);
+    const parent = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      include: { children: { select: { id: true } } },
+    });
     if (!parent || !parent.children || parent.children.length === 0) {
       return res.json({ success: true, data: [] });
     }
@@ -258,23 +273,26 @@ const getMyChildrenFeeStatuses = async (req, res) => {
     const academicYear = await getCurrentAcademicYear();
     const results = [];
 
-    for (const childId of parent.children) {
-      const studentClass = await Class.findOne({ students: childId });
+    for (const child of parent.children) {
+      const childId = child.id;
+      const studentClass = await prisma.class.findFirst({
+        where: { students: { some: { id: childId } } },
+      });
       if (!studentClass) {
         results.push({ childId, feeStatus: "pending", statusUpdatedAt: null });
         continue;
       }
 
-      const query = {
+      const where = {
         studentId: childId,
-        classId: studentClass._id,
+        classId: studentClass.id,
         term: "current",
       };
       if (academicYear) {
-        query.academicYearId = academicYear._id;
+        where.academicYearId = academicYear.id;
       }
 
-      const record = await FeeStatus.findOne(query);
+      const record = await prisma.feeStatus.findFirst({ where });
       results.push({
         childId,
         feeStatus: record ? record.feeStatus : "pending",

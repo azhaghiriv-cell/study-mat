@@ -1,7 +1,26 @@
-const Test = require("../models/Test");
-const TestSubmission = require("../models/TestSubmission");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 const { createNotification } = require("../services/notificationService");
+
+const formatTest = (t) => {
+  if (!t) return t;
+  const { class: cls, subject, teacher, ...rest } = t;
+  return {
+    ...rest,
+    ...(cls !== undefined ? { classId: cls } : {}),
+    ...(subject !== undefined ? { subjectId: subject } : {}),
+    ...(teacher !== undefined ? { teacherId: teacher } : {}),
+  };
+};
+
+const formatTestSubmission = (sub) => {
+  if (!sub) return sub;
+  const { student, test, ...rest } = sub;
+  return {
+    ...rest,
+    ...(student !== undefined ? { studentId: student } : {}),
+    ...(test !== undefined ? { testId: formatTest(test) } : {}),
+  };
+};
 
 // @desc    Create new test
 // @route   POST /api/tests
@@ -9,49 +28,54 @@ const { createNotification } = require("../services/notificationService");
 const createTest = async (req, res) => {
   try {
     const { title, description, classId, subjectId, testDate, durationMinutes, maxMarks, status } = req.body;
-    const teacherId = req.user._id;
+    const teacherId = req.user.id;
 
-    const classData = await Class.findById(classId);
-    if (!classData || classData.teacherId.toString() !== teacherId.toString()) {
+    const classData = await prisma.class.findUnique({
+      where: { id: classId },
+      include: { students: { select: { id: true } } },
+    });
+    if (!classData || classData.teacherId !== teacherId) {
       return res.status(403).json({ success: false, message: "Class not found or unauthorized" });
     }
 
-    const test = await Test.create({
-      title,
-      description,
-      classId,
-      subjectId,
-      teacherId,
-      testDate,
-      durationMinutes,
-      maxMarks,
-      status: status || "draft",
-      publishedAt: status === "published" ? Date.now() : null,
+    const test = await prisma.test.create({
+      data: {
+        title,
+        description: description || null,
+        classId,
+        subjectId,
+        teacherId,
+        testDate: new Date(testDate),
+        durationMinutes: durationMinutes !== undefined && durationMinutes !== null && durationMinutes !== "" ? Number(durationMinutes) : null,
+        maxMarks: maxMarks !== undefined && maxMarks !== null && maxMarks !== "" ? Number(maxMarks) : null,
+        status: status || "draft",
+        publishedAt: status === "published" ? new Date() : null,
+      },
     });
 
     res.status(201).json({ success: true, message: "Test created", data: test });
 
     if (status === "published") {
-      classData.students.forEach(studentId => {
+      classData.students.forEach((student) => {
         createNotification({
-          recipientId: studentId,
+          recipientId: student.id,
           senderId: teacherId,
           type: "test_assigned",
           title: "New Test Assigned",
           message: `${title} has been scheduled for ${classData.className} on ${new Date(testDate).toLocaleDateString()}`,
-          relatedId: test._id,
-          relatedModel: "Test"
+          relatedId: test.id,
+          relatedModel: "Test",
         });
       });
-      
+
       createNotification({
         recipientId: teacherId,
         senderId: teacherId,
         type: "test_created",
         title: "Test Published",
         message: `You successfully published test '${title}' for ${classData.className}.`,
-        relatedId: test._id,
-        relatedModel: "Test"
+        relatedId: test.id,
+        relatedModel: "Test",
       });
     }
   } catch (error) {
@@ -64,11 +88,15 @@ const createTest = async (req, res) => {
 // @access  Private (Teacher)
 const getTeacherTests = async (req, res) => {
   try {
-    const tests = await Test.find({ teacherId: req.user._id })
-      .populate("classId", "className")
-      .populate("subjectId", "name")
-      .sort({ createdAt: -1 });
-    res.json({ success: true, data: tests });
+    const tests = await prisma.test.findMany({
+      where: { teacherId: req.user.id },
+      include: {
+        class: { select: { id: true, className: true } },
+        subject: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    res.json({ success: true, data: tests.map(formatTest) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -79,21 +107,29 @@ const getTeacherTests = async (req, res) => {
 // @access  Private (Student)
 const getStudentTests = async (req, res) => {
   try {
-    const studentClass = await Class.findOne({ students: req.user._id });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: req.user.id } } },
+    });
     if (!studentClass) return res.json({ success: true, data: [] });
 
-    const tests = await Test.find({ classId: studentClass._id, status: "published" })
-      .populate("subjectId", "name")
-      .populate("teacherId", "name")
-      .sort({ testDate: 1 });
-      
+    const tests = await prisma.test.findMany({
+      where: { classId: studentClass.id, status: "published" },
+      include: {
+        subject: { select: { id: true, name: true } },
+        teacher: { select: { id: true, name: true } },
+      },
+      orderBy: { testDate: "asc" },
+    });
+
     // Fetch submissions to attach status
-    const submissions = await TestSubmission.find({ studentId: req.user._id });
-    const formatted = tests.map(t => {
-      const sub = submissions.find(s => s.testId.toString() === t._id.toString());
+    const submissions = await prisma.testSubmission.findMany({
+      where: { studentId: req.user.id },
+    });
+    const formatted = tests.map((t) => {
+      const sub = submissions.find((s) => s.testId === t.id);
       return {
-        ...t.toObject(),
-        submissionStatus: sub ? sub.status : null
+        ...formatTest(t),
+        submissionStatus: sub ? sub.status : null,
       };
     });
 
@@ -108,14 +144,18 @@ const getStudentTests = async (req, res) => {
 // @access  Private
 const getTestById = async (req, res) => {
   try {
-    const test = await Test.findById(req.params.id)
-      .populate("classId", "className students")
-      .populate("subjectId", "name")
-      .populate("teacherId", "name");
+    const test = await prisma.test.findUnique({
+      where: { id: req.params.id },
+      include: {
+        class: { select: { id: true, className: true, students: { select: { id: true } } } },
+        subject: { select: { id: true, name: true } },
+        teacher: { select: { id: true, name: true } },
+      },
+    });
 
     if (!test) return res.status(404).json({ success: false, message: "Test not found" });
 
-    res.json({ success: true, data: test });
+    res.json({ success: true, data: formatTest(test) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -127,28 +167,36 @@ const getTestById = async (req, res) => {
 const submitTest = async (req, res) => {
   try {
     const { id } = req.params;
-    const studentId = req.user._id;
+    const studentId = req.user.id;
 
-    const test = await Test.findById(id);
+    const test = await prisma.test.findUnique({ where: { id } });
     if (!test || test.status !== "published") {
       return res.status(404).json({ success: false, message: "Test not found" });
     }
 
-    let submission = await TestSubmission.findOne({ testId: id, studentId });
+    let submission = await prisma.testSubmission.findFirst({
+      where: { testId: id, studentId },
+    });
     if (submission) {
       if (submission.status === "submitted" || submission.status === "graded") {
         return res.status(400).json({ success: false, message: "Already submitted" });
       }
-      submission.status = "submitted";
-      submission.submittedAt = Date.now();
-      await submission.save();
+      submission = await prisma.testSubmission.update({
+        where: { id: submission.id },
+        data: {
+          status: "submitted",
+          submittedAt: new Date(),
+        },
+      });
     } else {
-      submission = await TestSubmission.create({
-        testId: id,
-        studentId,
-        classId: test.classId,
-        submittedAt: Date.now(),
-        status: "submitted"
+      submission = await prisma.testSubmission.create({
+        data: {
+          testId: id,
+          studentId,
+          classId: test.classId,
+          submittedAt: new Date(),
+          status: "submitted",
+        },
       });
     }
 
@@ -160,8 +208,8 @@ const submitTest = async (req, res) => {
       type: "test_submission",
       title: "Student Ready for Test",
       message: `A student is ready for ${test.title}`,
-      relatedId: submission._id,
-      relatedModel: "TestSubmission"
+      relatedId: submission.id,
+      relatedModel: "TestSubmission",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -173,21 +221,21 @@ const submitTest = async (req, res) => {
 // @access  Private (Teacher)
 const getTeacherApprovals = async (req, res) => {
   try {
-    const tests = await Test.find({ teacherId: req.user._id }).select('_id');
-    const testIds = tests.map(t => t._id);
+    const submissions = await prisma.testSubmission.findMany({
+      where: { test: { teacherId: req.user.id } },
+      include: {
+        student: { select: { id: true, name: true } },
+        test: {
+          include: {
+            class: { select: { id: true, className: true } },
+            subject: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { submittedAt: "desc" },
+    });
 
-    const submissions = await TestSubmission.find({ testId: { $in: testIds } })
-      .populate("studentId", "name")
-      .populate({
-        path: "testId",
-        populate: [
-          { path: "classId", select: "className" },
-          { path: "subjectId", select: "name" }
-        ]
-      })
-      .sort({ submittedAt: -1 });
-
-    res.json({ success: true, data: submissions });
+    res.json({ success: true, data: submissions.map(formatTestSubmission) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -201,28 +249,35 @@ const reviewSubmission = async (req, res) => {
     const { marks, feedback } = req.body;
     const { id } = req.params;
 
-    const submission = await TestSubmission.findById(id).populate("testId");
-    if (!submission || submission.testId.teacherId.toString() !== req.user._id.toString()) {
+    const submission = await prisma.testSubmission.findUnique({
+      where: { id },
+      include: { test: true },
+    });
+    if (!submission || submission.test.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    submission.status = "graded";
-    submission.marks = marks !== undefined ? marks : submission.marks;
-    submission.feedback = feedback || "";
-    submission.reviewedAt = Date.now();
-    submission.reviewedBy = req.user._id;
-    await submission.save();
+    await prisma.testSubmission.update({
+      where: { id },
+      data: {
+        status: "graded",
+        marks: marks !== undefined && marks !== null && marks !== "" ? Number(marks) : submission.marks,
+        feedback: feedback || "",
+        reviewedAt: new Date(),
+        reviewedBy: req.user.id,
+      },
+    });
 
-    res.json({ success: true, message: `Test graded successfully` });
+    res.json({ success: true, message: "Test graded successfully" });
 
     createNotification({
       recipientId: submission.studentId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "test_graded",
       title: "Test Graded",
-      message: `Your test '${submission.testId.title}' has been graded. Marks: ${marks}`,
-      relatedId: submission._id,
-      relatedModel: "TestSubmission"
+      message: `Your test '${submission.test.title}' has been graded. Marks: ${marks}`,
+      relatedId: submission.id,
+      relatedModel: "TestSubmission",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -234,7 +289,9 @@ const reviewSubmission = async (req, res) => {
 // @access  Private (Student)
 const getStudentHistory = async (req, res) => {
   try {
-    const submissions = await TestSubmission.find({ studentId: req.user._id });
+    const submissions = await prisma.testSubmission.findMany({
+      where: { studentId: req.user.id },
+    });
     res.json({ success: true, data: submissions });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -247,55 +304,65 @@ const getStudentHistory = async (req, res) => {
 const updateTest = async (req, res) => {
   try {
     const { id } = req.params;
-    const test = await Test.findById(id);
+    const test = await prisma.test.findUnique({ where: { id } });
 
-    if (!test || test.teacherId.toString() !== req.user._id.toString()) {
+    if (!test || test.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Unauthorized or test not found" });
     }
 
     const { title, description, classId, subjectId, testDate, durationMinutes, maxMarks, status } = req.body;
-    
-    test.title = title || test.title;
-    test.description = description || test.description;
-    test.classId = classId || test.classId;
-    test.subjectId = subjectId || test.subjectId;
-    test.testDate = testDate || test.testDate;
-    test.durationMinutes = durationMinutes || test.durationMinutes;
-    test.maxMarks = maxMarks || test.maxMarks;
-    test.status = status || test.status;
+
+    const updateData = {
+      title: title || test.title,
+      description: description !== undefined ? description : test.description,
+      classId: classId || test.classId,
+      subjectId: subjectId || test.subjectId,
+      testDate: testDate ? new Date(testDate) : test.testDate,
+      durationMinutes: durationMinutes !== undefined && durationMinutes !== null && durationMinutes !== "" ? Number(durationMinutes) : test.durationMinutes,
+      maxMarks: maxMarks !== undefined && maxMarks !== null && maxMarks !== "" ? Number(maxMarks) : test.maxMarks,
+      status: status || test.status,
+    };
 
     if (status === "published" && !test.publishedAt) {
-      test.publishedAt = Date.now();
-      
-      const { createNotification } = require("../services/notificationService");
-      const classData = await Class.findById(test.classId);
+      updateData.publishedAt = new Date();
+    }
+
+    const updatedTest = await prisma.test.update({
+      where: { id },
+      data: updateData,
+    });
+
+    if (status === "published" && !test.publishedAt) {
+      const classData = await prisma.class.findUnique({
+        where: { id: updatedTest.classId },
+        include: { students: { select: { id: true } } },
+      });
       if (classData) {
-        classData.students.forEach(studentId => {
+        classData.students.forEach((student) => {
           createNotification({
-            recipientId: studentId,
-            senderId: req.user._id,
+            recipientId: student.id,
+            senderId: req.user.id,
             type: "test_assigned",
             title: "New Test Assigned",
-            message: `${test.title} has been scheduled for ${classData.className} on ${new Date(test.testDate).toLocaleDateString()}`,
-            relatedId: test._id,
-            relatedModel: "Test"
+            message: `${updatedTest.title} has been scheduled for ${classData.className} on ${new Date(updatedTest.testDate).toLocaleDateString()}`,
+            relatedId: updatedTest.id,
+            relatedModel: "Test",
           });
         });
-        
+
         createNotification({
-          recipientId: req.user._id,
-          senderId: req.user._id,
+          recipientId: req.user.id,
+          senderId: req.user.id,
           type: "test_created",
           title: "Test Published",
-          message: `You successfully published test '${test.title}' for ${classData.className}.`,
-          relatedId: test._id,
-          relatedModel: "Test"
+          message: `You successfully published test '${updatedTest.title}' for ${classData.className}.`,
+          relatedId: updatedTest.id,
+          relatedModel: "Test",
         });
       }
     }
 
-    await test.save();
-    res.json({ success: true, message: "Test updated successfully", data: test });
+    res.json({ success: true, message: "Test updated successfully", data: updatedTest });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -307,15 +374,14 @@ const updateTest = async (req, res) => {
 const deleteTest = async (req, res) => {
   try {
     const { id } = req.params;
-    const test = await Test.findById(id);
+    const test = await prisma.test.findUnique({ where: { id } });
 
-    if (!test || test.teacherId.toString() !== req.user._id.toString()) {
+    if (!test || test.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Unauthorized or test not found" });
     }
 
-    await test.deleteOne();
-    await TestSubmission.deleteMany({ testId: id });
-    
+    await prisma.test.delete({ where: { id } });
+
     res.json({ success: true, message: "Test deleted successfully" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

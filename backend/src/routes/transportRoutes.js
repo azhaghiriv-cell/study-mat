@@ -7,13 +7,14 @@ const transportAttendanceController = require("../controllers/transportAttendanc
 const transportTrackingController = require("../controllers/transportTrackingController");
 
 router.get("/debug-indexes", async (req, res) => {
-  const User = require("../models/User");
-  const Attendant = require("../models/Attendant");
-  const Driver = require("../models/Driver");
-  const userIndexes = await User.collection.indexes();
-  const attendantIndexes = await Attendant.collection.indexes();
-  const driverIndexes = await Driver.collection.indexes();
-  res.json({ userIndexes, attendantIndexes, driverIndexes });
+  const { prisma } = require("../config/prisma");
+  const indexes = await prisma.$queryRaw`
+    SELECT tablename, indexname, indexdef
+    FROM pg_indexes
+    WHERE schemaname = 'public'
+      AND tablename IN ('User', 'Attendant', 'Driver')
+  `;
+  res.json({ indexes });
 });
 
 router.use(protect);

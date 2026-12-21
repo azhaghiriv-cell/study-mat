@@ -1,5 +1,4 @@
-const User = require("../models/User");
-const TeacherAssignment = require("../models/TeacherAssignment");
+const { prisma } = require("../config/prisma");
 const bcrypt = require("bcryptjs");
 
 // @desc    Get all teachers
@@ -7,22 +6,33 @@ const bcrypt = require("bcryptjs");
 // @access  Private (Principal)
 const getTeachers = async (req, res) => {
   try {
-    const filter = { role: "teacher" };
-    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
+    const where = { role: "teacher" };
+    if (req.user.schoolId) where.schoolId = req.user.schoolId;
 
-    const teachers = await User.find(filter).select("-password").sort({ createdAt: -1 });
-    
+    const teachers = await prisma.user.findMany({
+      where,
+      omit: { password: true },
+      orderBy: { createdAt: "desc" },
+    });
+
     // Fetch assignments for these teachers
-    const assignments = await TeacherAssignment.find({ teacherId: { $in: teachers.map(t => t._id) } })
-      .populate('standardId', 'name')
-      .populate('sectionId', 'name');
+    const teacherIds = teachers.map((t) => t.id);
+    const assignments = teacherIds.length
+      ? await prisma.teacherAssignment.findMany({
+          where: { teacherId: { in: teacherIds } },
+          include: {
+            standard: { select: { name: true } },
+            section: { select: { name: true } },
+          },
+        })
+      : [];
 
-    const teachersWithAssignments = teachers.map(t => {
-      const assigned = assignments.filter(a => a.teacherId.toString() === t._id.toString());
+    const teachersWithAssignments = teachers.map((t) => {
+      const assigned = assignments.filter((a) => a.teacherId === t.id);
       return {
-        ...t.toObject(),
-        classesAssigned: assigned.map(a => `${a.standardId?.name} - ${a.sectionId?.name}`),
-        subjectsAssigned: assigned.map(a => a.subject).filter(Boolean)
+        ...t,
+        classesAssigned: assigned.map((a) => `${a.standard?.name} - ${a.section?.name}`),
+        subjectsAssigned: assigned.map((a) => a.subject).filter(Boolean),
       };
     });
 
@@ -39,35 +49,37 @@ const createTeacher = async (req, res) => {
   try {
     const { name, email, mobileNumber, phone, password } = req.body;
     const mobile = (mobileNumber || phone || "").trim();
-    const cleanEmail = email ? email.trim().toLowerCase() : undefined;
+    const cleanEmail = email ? email.trim().toLowerCase() : null;
 
     if (!name || !mobile || !password) {
       return res.status(400).json({ success: false, message: "Name, mobile number, and password are required" });
     }
 
-    const query = [{ mobileNumber: mobile }, { phone: mobile }];
-    if (cleanEmail) query.push({ email: cleanEmail });
+    const orConditions = [{ mobileNumber: mobile }, { phone: mobile }];
+    if (cleanEmail) orConditions.push({ email: cleanEmail });
 
-    const userExists = await User.findOne({ $or: query });
+    const userExists = await prisma.user.findFirst({ where: { OR: orConditions } });
     if (userExists) {
       return res.status(400).json({ success: false, message: "User with this mobile number or email already exists" });
     }
 
-    const newTeacher = await User.create({
-      name,
-      email: cleanEmail || undefined,
-      mobileNumber: mobile,
-      phone: mobile,
-      password,
-      role: "teacher",
-      status: "active",
-      schoolId: req.user.schoolId || null,
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    const newTeacher = await prisma.user.create({
+      data: {
+        name,
+        email: cleanEmail,
+        mobileNumber: mobile,
+        phone: mobile,
+        password: hashedPassword,
+        role: "teacher",
+        status: "active",
+        schoolId: req.user.schoolId || null,
+      },
+      omit: { password: true },
     });
 
-    const teacherData = newTeacher.toObject();
-    delete teacherData.password;
-
-    res.status(201).json({ success: true, message: "Teacher created successfully", data: teacherData });
+    res.status(201).json({ success: true, message: "Teacher created successfully", data: newTeacher });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -78,7 +90,10 @@ const createTeacher = async (req, res) => {
 // @access  Private (Principal)
 const getTeacherById = async (req, res) => {
   try {
-    const teacher = await User.findById(req.params.id).select("-password");
+    const teacher = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      omit: { password: true },
+    });
     if (!teacher || teacher.role !== "teacher") {
       return res.status(404).json({ success: false, message: "Teacher not found" });
     }
@@ -87,9 +102,9 @@ const getTeacherById = async (req, res) => {
       return res.status(403).json({ success: false, message: "Not authorized to access this teacher" });
     }
 
-    const classes = await Class.find({ teacherId: teacher._id });
+    const classes = await prisma.class.findMany({ where: { teacherId: teacher.id } });
 
-    res.json({ success: true, data: { ...teacher.toObject(), assignments: classes } });
+    res.json({ success: true, data: { ...teacher, assignments: classes } });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -103,8 +118,8 @@ const updateTeacher = async (req, res) => {
     const { name, email, mobileNumber, phone, password } = req.body;
     const mobile = (mobileNumber || phone || "").trim();
     const cleanEmail = email ? email.trim().toLowerCase() : undefined;
-    
-    const teacher = await User.findById(req.params.id);
+
+    const teacher = await prisma.user.findUnique({ where: { id: req.params.id } });
     if (!teacher || teacher.role !== "teacher") {
       return res.status(404).json({ success: false, message: "Teacher not found" });
     }
@@ -113,38 +128,46 @@ const updateTeacher = async (req, res) => {
       return res.status(403).json({ success: false, message: "Not authorized to access this teacher" });
     }
 
+    const updateData = {};
+
     if (cleanEmail && cleanEmail !== teacher.email) {
-      const emailExists = await User.findOne({ email: cleanEmail, _id: { $ne: teacher._id } });
+      const emailExists = await prisma.user.findFirst({
+        where: { email: cleanEmail, id: { not: teacher.id } },
+      });
       if (emailExists) {
         return res.status(400).json({ success: false, message: "Email already in use" });
       }
-      teacher.email = cleanEmail;
+      updateData.email = cleanEmail;
     } else if (email === "") {
-      teacher.email = undefined;
+      updateData.email = null;
     }
 
     if (mobile && mobile !== teacher.mobileNumber && mobile !== teacher.phone) {
-      const mobileExists = await User.findOne({
-        $or: [{ mobileNumber: mobile }, { phone: mobile }],
-        _id: { $ne: teacher._id }
+      const mobileExists = await prisma.user.findFirst({
+        where: {
+          OR: [{ mobileNumber: mobile }, { phone: mobile }],
+          id: { not: teacher.id },
+        },
       });
       if (mobileExists) {
         return res.status(400).json({ success: false, message: "Mobile number already in use" });
       }
-      teacher.mobileNumber = mobile;
-      teacher.phone = mobile;
+      updateData.mobileNumber = mobile;
+      updateData.phone = mobile;
     }
 
-    if (name) teacher.name = name;
+    if (name) updateData.name = name;
     if (password) {
-      teacher.password = password;
+      updateData.password = await bcrypt.hash(password, 10);
     }
-    await teacher.save();
 
-    const teacherData = teacher.toObject();
-    delete teacherData.password;
+    const updatedTeacher = await prisma.user.update({
+      where: { id: teacher.id },
+      data: updateData,
+      omit: { password: true },
+    });
 
-    res.json({ success: true, message: "Teacher updated successfully", data: teacherData });
+    res.json({ success: true, message: "Teacher updated successfully", data: updatedTeacher });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -156,12 +179,12 @@ const updateTeacher = async (req, res) => {
 const updateTeacherStatus = async (req, res) => {
   try {
     const { status } = req.body; // active, blocked
-    
+
     if (!["active", "blocked", "inactive"].includes(status)) {
       return res.status(400).json({ success: false, message: "Invalid status" });
     }
 
-    const teacher = await User.findById(req.params.id);
+    const teacher = await prisma.user.findUnique({ where: { id: req.params.id } });
     if (!teacher || teacher.role !== "teacher") {
       return res.status(404).json({ success: false, message: "Teacher not found" });
     }
@@ -170,10 +193,12 @@ const updateTeacherStatus = async (req, res) => {
       return res.status(403).json({ success: false, message: "Not authorized to access this teacher" });
     }
 
-    teacher.status = status;
-    await teacher.save();
+    const updated = await prisma.user.update({
+      where: { id: teacher.id },
+      data: { status },
+    });
 
-    res.json({ success: true, message: "Teacher status updated", data: teacher.status });
+    res.json({ success: true, message: "Teacher status updated", data: updated.status });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -184,7 +209,7 @@ const updateTeacherStatus = async (req, res) => {
 // @access  Private (Principal)
 const deleteTeacher = async (req, res) => {
   try {
-    const teacher = await User.findById(req.params.id);
+    const teacher = await prisma.user.findUnique({ where: { id: req.params.id } });
     if (!teacher || teacher.role !== "teacher") {
       return res.status(404).json({ success: false, message: "Teacher not found" });
     }
@@ -193,10 +218,9 @@ const deleteTeacher = async (req, res) => {
       return res.status(403).json({ success: false, message: "Not authorized to access this teacher" });
     }
 
-    await User.findByIdAndDelete(req.params.id);
-    
     // Remove them from teacher assignments
-    await TeacherAssignment.deleteMany({ teacherId: req.params.id });
+    await prisma.teacherAssignment.deleteMany({ where: { teacherId: req.params.id } });
+    await prisma.user.delete({ where: { id: req.params.id } });
 
     res.json({ success: true, message: "Teacher deleted successfully" });
   } catch (error) {

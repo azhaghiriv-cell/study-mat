@@ -1,14 +1,13 @@
-const AcademicYear = require("../models/AcademicYear");
-const Class = require("../models/Class");
-const Enrollment = require("../models/Enrollment");
-const User = require("../models/User");
+const { prisma } = require("../config/prisma");
 
 // @desc    Get all academic years
 // @route   GET /api/academic-years
 // @access  Private
 const getAcademicYears = async (req, res) => {
   try {
-    const years = await AcademicYear.find().sort({ startDate: -1 });
+    const years = await prisma.academicYear.findMany({
+      orderBy: { startDate: "desc" },
+    });
     res.json({ success: true, data: years });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -20,7 +19,9 @@ const getAcademicYears = async (req, res) => {
 // @access  Private
 const getAcademicYearById = async (req, res) => {
   try {
-    const year = await AcademicYear.findById(req.params.id);
+    const year = await prisma.academicYear.findUnique({
+      where: { id: req.params.id },
+    });
     if (!year) {
       return res.status(404).json({ success: false, message: "Academic year not found" });
     }
@@ -38,7 +39,7 @@ const createAcademicYear = async (req, res) => {
     const { name, startDate, endDate } = req.body;
 
     // Check for overlap or duplicate names
-    const existing = await AcademicYear.findOne({ name });
+    const existing = await prisma.academicYear.findFirst({ where: { name } });
     if (existing) {
       return res.status(400).json({ success: false, message: "An academic year with this name already exists" });
     }
@@ -47,11 +48,13 @@ const createAcademicYear = async (req, res) => {
       return res.status(400).json({ success: false, message: "End date must be after start date" });
     }
 
-    const newYear = await AcademicYear.create({
-      name,
-      startDate,
-      endDate,
-      status: "upcoming"
+    const newYear = await prisma.academicYear.create({
+      data: {
+        name,
+        startDate: new Date(startDate),
+        endDate: new Date(endDate),
+        status: "upcoming",
+      },
     });
 
     res.status(201).json({ success: true, message: "Academic Year created", data: newYear });
@@ -66,15 +69,17 @@ const createAcademicYear = async (req, res) => {
 const updateAcademicYear = async (req, res) => {
   try {
     const { name, startDate, endDate, status } = req.body;
-    const targetYear = await AcademicYear.findById(req.params.id);
-    
+    const targetYear = await prisma.academicYear.findUnique({
+      where: { id: req.params.id },
+    });
+
     if (!targetYear) {
       return res.status(404).json({ success: false, message: "Academic year not found" });
     }
 
     // Check name duplication if name is being changed
     if (name && name !== targetYear.name) {
-      const existing = await AcademicYear.findOne({ name });
+      const existing = await prisma.academicYear.findFirst({ where: { name } });
       if (existing) {
         return res.status(400).json({ success: false, message: "An academic year with this name already exists" });
       }
@@ -86,14 +91,21 @@ const updateAcademicYear = async (req, res) => {
 
     // If changing to active, ensure others are completed
     if (status === "active" && targetYear.status !== "active") {
-      await AcademicYear.updateMany({ status: "active" }, { status: "completed" });
+      await prisma.academicYear.updateMany({
+        where: { status: "active" },
+        data: { status: "completed" },
+      });
     }
 
-    const updatedYear = await AcademicYear.findByIdAndUpdate(
-      req.params.id,
-      { name, startDate, endDate, status },
-      { new: true, runValidators: true }
-    );
+    const updatedYear = await prisma.academicYear.update({
+      where: { id: req.params.id },
+      data: {
+        ...(name !== undefined && { name }),
+        ...(startDate !== undefined && { startDate: new Date(startDate) }),
+        ...(endDate !== undefined && { endDate: new Date(endDate) }),
+        ...(status !== undefined && { status }),
+      },
+    });
 
     res.json({ success: true, message: "Academic year updated", data: updatedYear });
   } catch (error) {
@@ -106,8 +118,10 @@ const updateAcademicYear = async (req, res) => {
 // @access  Private (Principal only)
 const deleteAcademicYear = async (req, res) => {
   try {
-    const targetYear = await AcademicYear.findById(req.params.id);
-    
+    const targetYear = await prisma.academicYear.findUnique({
+      where: { id: req.params.id },
+    });
+
     if (!targetYear) {
       return res.status(404).json({ success: false, message: "Academic year not found" });
     }
@@ -117,12 +131,14 @@ const deleteAcademicYear = async (req, res) => {
     }
 
     // Optional: check if there are enrollments tied to this academic year
-    const enrollmentsCount = await Enrollment.countDocuments({ academicYearId: req.params.id });
+    const enrollmentsCount = await prisma.enrollment.count({
+      where: { academicYearId: req.params.id },
+    });
     if (enrollmentsCount > 0) {
       return res.status(400).json({ success: false, message: "Cannot delete academic year with existing enrollments" });
     }
 
-    await targetYear.deleteOne();
+    await prisma.academicYear.delete({ where: { id: req.params.id } });
     res.json({ success: true, message: "Academic year deleted" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -134,17 +150,27 @@ const deleteAcademicYear = async (req, res) => {
 // @access  Private (Principal only)
 const activateAcademicYear = async (req, res) => {
   try {
-    const targetYear = await AcademicYear.findById(req.params.id);
+    const targetYear = await prisma.academicYear.findUnique({
+      where: { id: req.params.id },
+    });
     if (!targetYear) return res.status(404).json({ success: false, message: "Academic year not found" });
 
     // Ensure no other year is active
-    await AcademicYear.updateMany({ status: "active" }, { status: "completed" });
-    targetYear.status = "active";
-    await targetYear.save();
+    await prisma.academicYear.updateMany({
+      where: { status: "active" },
+      data: { status: "completed" },
+    });
+
+    const updatedYear = await prisma.academicYear.update({
+      where: { id: targetYear.id },
+      data: { status: "active" },
+    });
 
     // Migration Strategy: Load all Enrollments for this target year
-    const activeEnrollments = await Enrollment.find({ academicYearId: targetYear._id, status: "active" });
-    
+    const activeEnrollments = await prisma.enrollment.findMany({
+      where: { academicYearId: targetYear.id, status: "active" },
+    });
+
     // Group them by ClassId
     const classToStudentsMap = {};
     for (const enr of activeEnrollments) {
@@ -154,15 +180,21 @@ const activateAcademicYear = async (req, res) => {
       classToStudentsMap[enr.classId].push(enr.studentId);
     }
 
-    // Clear all existing students in Classes
-    await Class.updateMany({}, { students: [] });
-
-    // Push new students to Classes
-    for (const [classId, studentIds] of Object.entries(classToStudentsMap)) {
-      await Class.findByIdAndUpdate(classId, { students: studentIds });
+    // Update all classes' student rosters
+    const allClasses = await prisma.class.findMany({ select: { id: true } });
+    for (const cls of allClasses) {
+      const studentIds = classToStudentsMap[cls.id] || [];
+      await prisma.class.update({
+        where: { id: cls.id },
+        data: {
+          students: {
+            set: studentIds.map((id) => ({ id })),
+          },
+        },
+      });
     }
 
-    res.json({ success: true, message: "Academic year activated and class rosters updated", data: targetYear });
+    res.json({ success: true, message: "Academic year activated and class rosters updated", data: updatedYear });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -174,5 +206,5 @@ module.exports = {
   createAcademicYear,
   updateAcademicYear,
   deleteAcademicYear,
-  activateAcademicYear
+  activateAcademicYear,
 };

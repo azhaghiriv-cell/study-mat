@@ -1,7 +1,4 @@
-const Standard = require("../models/Standard");
-const Section = require("../models/Section");
-const TeacherAssignment = require("../models/TeacherAssignment");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
 
 // --- STANDARDS ---
 
@@ -10,10 +7,12 @@ exports.createStandard = async (req, res) => {
     const { name } = req.body;
     if (!name) return res.status(400).json({ success: false, message: "Standard name is required" });
 
-    const standardExists = await Standard.findOne({ name });
+    const standardExists = await prisma.standard.findUnique({ where: { name } });
     if (standardExists) return res.status(400).json({ success: false, message: "Standard already exists" });
 
-    const standard = await Standard.create({ name, createdBy: req.user._id });
+    const standard = await prisma.standard.create({
+      data: { name, createdBy: req.user.id },
+    });
     res.status(201).json({ success: true, message: "Standard created successfully", data: standard });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -22,11 +21,15 @@ exports.createStandard = async (req, res) => {
 
 exports.getStandards = async (req, res) => {
   try {
-    const standards = await Standard.find().populate("createdBy", "name");
-    // Also fetch sections for convenience
-    const standardsWithSections = await Promise.all(standards.map(async (std) => {
-      const sections = await Section.find({ standardId: std._id });
-      return { ...std.toObject(), sections };
+    const standards = await prisma.standard.findMany({
+      include: {
+        creator: { select: { id: true, name: true } },
+        sections: true,
+      },
+    });
+    const standardsWithSections = standards.map(({ creator, ...std }) => ({
+      ...std,
+      createdBy: creator || std.createdBy,
     }));
     res.json({ success: true, data: standardsWithSections });
   } catch (error) {
@@ -37,8 +40,13 @@ exports.getStandards = async (req, res) => {
 exports.updateStandard = async (req, res) => {
   try {
     const { name } = req.body;
-    const standard = await Standard.findByIdAndUpdate(req.params.id, { name }, { new: true });
-    if (!standard) return res.status(404).json({ success: false, message: "Standard not found" });
+    const existing = await prisma.standard.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Standard not found" });
+
+    const standard = await prisma.standard.update({
+      where: { id: req.params.id },
+      data: { name },
+    });
     res.json({ success: true, message: "Standard updated", data: standard });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -47,24 +55,27 @@ exports.updateStandard = async (req, res) => {
 
 exports.deleteStandard = async (req, res) => {
   try {
-    const standard = await Standard.findById(req.params.id);
+    const standard = await prisma.standard.findUnique({
+      where: { id: req.params.id },
+      include: { sections: true },
+    });
     if (!standard) return res.status(404).json({ success: false, message: "Standard not found" });
 
-    // Find all sections for this standard
-    const sections = await Section.find({ standardId: standard._id });
-    const sectionIds = sections.map(s => s._id);
-
     // Delete corresponding Class documents and Teacher Assignments
-    for (const sec of sections) {
-      await Class.findOneAndDelete({ standard: standard.name, section: sec.name });
-      await TeacherAssignment.deleteMany({ sectionId: sec._id });
+    for (const sec of standard.sections) {
+      await prisma.class.deleteMany({
+        where: { standard: standard.name, section: sec.name },
+      });
+      await prisma.teacherAssignment.deleteMany({
+        where: { sectionId: sec.id },
+      });
     }
 
     // Delete all sections
-    await Section.deleteMany({ standardId: standard._id });
+    await prisma.section.deleteMany({ where: { standardId: standard.id } });
 
     // Delete the standard itself
-    await Standard.findByIdAndDelete(req.params.id);
+    await prisma.standard.delete({ where: { id: req.params.id } });
     res.json({ success: true, message: "Standard and its sections deleted successfully" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -78,21 +89,26 @@ exports.createSection = async (req, res) => {
     const { name, standardId } = req.body;
     if (!name || !standardId) return res.status(400).json({ success: false, message: "Name and Standard ID are required" });
 
-    const standardExists = await Standard.findById(standardId);
+    const standardExists = await prisma.standard.findUnique({ where: { id: standardId } });
     if (!standardExists) return res.status(404).json({ success: false, message: "Standard not found" });
 
-    const sectionExists = await Section.findOne({ name, standardId });
+    const sectionExists = await prisma.section.findFirst({ where: { name, standardId } });
     if (sectionExists) return res.status(400).json({ success: false, message: "Section already exists in this standard" });
 
-    const section = await Section.create({ name, standardId, createdBy: req.user._id });
+    const section = await prisma.section.create({
+      data: { name, standardId, createdBy: req.user.id },
+    });
 
     // Also create the Class representation so students can register for it
-    await Class.create({
-      standard: standardExists.name,
-      section: name,
-      className: `${standardExists.name} - ${name}`,
-      status: "active",
-      subjects: []
+    await prisma.class.create({
+      data: {
+        standard: standardExists.name,
+        standardId: standardExists.id,
+        section: name,
+        sectionId: section.id,
+        className: `${standardExists.name} - ${name}`,
+        status: "active",
+      },
     });
 
     res.status(201).json({ success: true, message: "Section created successfully", data: section });
@@ -104,8 +120,13 @@ exports.createSection = async (req, res) => {
 exports.updateSection = async (req, res) => {
   try {
     const { name } = req.body;
-    const section = await Section.findByIdAndUpdate(req.params.id, { name }, { new: true });
-    if (!section) return res.status(404).json({ success: false, message: "Section not found" });
+    const existing = await prisma.section.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Section not found" });
+
+    const section = await prisma.section.update({
+      where: { id: req.params.id },
+      data: { name },
+    });
     res.json({ success: true, message: "Section updated", data: section });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -114,22 +135,25 @@ exports.updateSection = async (req, res) => {
 
 exports.deleteSection = async (req, res) => {
   try {
-    const section = await Section.findById(req.params.id);
+    const section = await prisma.section.findUnique({
+      where: { id: req.params.id },
+      include: { standard: true },
+    });
     if (!section) return res.status(404).json({ success: false, message: "Section not found" });
 
     // Also delete the corresponding Class document and Teacher Assignment
-    const StandardModel = require("../models/Standard");
-    const standard = await StandardModel.findById(section.standardId);
-    if (standard) {
-      await Class.findOneAndDelete({ 
-        standard: standard.name, 
-        section: section.name 
+    if (section.standard) {
+      await prisma.class.deleteMany({
+        where: {
+          standard: section.standard.name,
+          section: section.name,
+        },
       });
     }
 
-    await TeacherAssignment.deleteMany({ sectionId: section._id });
+    await prisma.teacherAssignment.deleteMany({ where: { sectionId: section.id } });
 
-    await Section.findByIdAndDelete(req.params.id);
+    await prisma.section.delete({ where: { id: req.params.id } });
     res.json({ success: true, message: "Section deleted" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

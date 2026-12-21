@@ -1,6 +1,24 @@
-const HomeworkSubmission = require("../models/HomeworkSubmission");
-const Homework = require("../models/Homework");
-const Class = require("../models/Class");
+const { prisma } = require("../config/prisma");
+
+const formatHomeworkRef = (hw) => {
+  if (!hw) return hw;
+  const { class: cls, subject, ...rest } = hw;
+  return {
+    ...rest,
+    ...(cls !== undefined ? { classId: cls } : {}),
+    ...(subject !== undefined ? { subjectId: subject } : {}),
+  };
+};
+
+const formatSubmission = (sub) => {
+  if (!sub) return sub;
+  const { student, homework, ...rest } = sub;
+  return {
+    ...rest,
+    ...(student !== undefined ? { studentId: student } : {}),
+    ...(homework !== undefined ? { homeworkId: formatHomeworkRef(homework) } : {}),
+  };
+};
 
 // @desc    Submit homework
 // @route   POST /api/homework/:homeworkId/submit
@@ -9,56 +27,68 @@ const submitHomework = async (req, res) => {
   try {
     const { answerText } = req.body || {};
     const { homeworkId } = req.params;
-    const studentId = req.user._id;
+    const studentId = req.user.id;
 
-    const homework = await Homework.findById(homeworkId);
+    const homework = await prisma.homework.findUnique({ where: { id: homeworkId } });
     if (!homework || homework.status !== "published") {
       return res.status(404).json({ success: false, message: "Homework not found or not published" });
     }
 
-    const classData = await Class.findById(homework.classId);
-    if (!classData.students.includes(studentId)) {
+    const classData = await prisma.class.findUnique({
+      where: { id: homework.classId },
+      include: { students: { select: { id: true } } },
+    });
+    if (!classData || !classData.students.some((s) => s.id === studentId)) {
       return res.status(403).json({ success: false, message: "You do not belong to this class" });
     }
 
     const now = new Date();
-    
-    let attachments = [];
+
+    const attachments = [];
     if (req.file) {
       attachments.push({
         fileName: req.file.originalname,
         fileType: req.file.mimetype,
         url: req.file.path,
-        publicId: req.file.filename
+        publicId: req.file.filename,
       });
     }
-    
-    let submission = await HomeworkSubmission.findOne({ homeworkId, studentId });
+
+    let submission = await prisma.homeworkSubmission.findFirst({
+      where: { homeworkId, studentId },
+    });
     if (submission) {
       if (submission.status === "pending_approval" || submission.status === "approved") {
         return res.status(400).json({ success: false, message: "You have already submitted this completion request" });
       }
-      
+
       // Update existing submission if revision was required
-      submission.status = "pending_approval";
-      submission.submittedAt = now;
-      if (answerText) submission.answerText = answerText;
-      if (attachments.length > 0) submission.attachments = attachments;
-      await submission.save();
-    } else {
-      submission = await HomeworkSubmission.create({
-        homeworkId,
-        studentId,
-        classId: homework.classId,
-        submittedAt: now,
+      const updateData = {
         status: "pending_approval",
-        answerText: answerText || "",
-        attachments
+        submittedAt: now,
+      };
+      if (answerText) updateData.answerText = answerText;
+      if (attachments.length > 0) updateData.attachments = attachments;
+      submission = await prisma.homeworkSubmission.update({
+        where: { id: submission.id },
+        data: updateData,
+      });
+    } else {
+      submission = await prisma.homeworkSubmission.create({
+        data: {
+          homeworkId,
+          studentId,
+          classId: homework.classId,
+          submittedAt: now,
+          status: "pending_approval",
+          answerText: answerText || "",
+          attachments,
+        },
       });
     }
 
     res.status(201).json({ success: true, message: "Completion request sent successfully", data: submission });
-    
+
     // Notify teacher
     const { createNotification } = require("../services/notificationService");
     createNotification({
@@ -67,8 +97,8 @@ const submitHomework = async (req, res) => {
       type: "homework_completion_request",
       title: "Homework Completion Request",
       message: `A student has requested completion approval for ${homework.title}`,
-      relatedId: submission._id,
-      relatedModel: "HomeworkSubmission"
+      relatedId: submission.id,
+      relatedModel: "HomeworkSubmission",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -81,20 +111,22 @@ const submitHomework = async (req, res) => {
 const getHomeworkSubmissions = async (req, res) => {
   try {
     const { homeworkId } = req.params;
-    
-    const homework = await Homework.findById(homeworkId);
+
+    const homework = await prisma.homework.findUnique({ where: { id: homeworkId } });
     if (!homework) {
       return res.status(404).json({ success: false, message: "Homework not found" });
     }
 
-    if (homework.teacherId.toString() !== req.user._id.toString()) {
+    if (homework.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    const submissions = await HomeworkSubmission.find({ homeworkId })
-      .populate("studentId", "name email");
+    const submissions = await prisma.homeworkSubmission.findMany({
+      where: { homeworkId },
+      include: { student: { select: { id: true, name: true, email: true } } },
+    });
 
-    res.json({ success: true, data: submissions });
+    res.json({ success: true, data: submissions.map(formatSubmission) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -112,34 +144,40 @@ const reviewSubmission = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid status" });
     }
 
-    const submission = await HomeworkSubmission.findById(submissionId).populate("homeworkId");
+    const submission = await prisma.homeworkSubmission.findUnique({
+      where: { id: submissionId },
+      include: { homework: true },
+    });
     if (!submission) {
       return res.status(404).json({ success: false, message: "Submission not found" });
     }
 
-    if (submission.homeworkId.teacherId.toString() !== req.user._id.toString()) {
+    if (submission.homework.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    submission.status = status;
-    submission.feedback = feedback || "";
-    submission.reviewedAt = Date.now();
-    submission.reviewedBy = req.user._id;
+    const updatedSubmission = await prisma.homeworkSubmission.update({
+      where: { id: submissionId },
+      data: {
+        status,
+        feedback: feedback || "",
+        reviewedAt: new Date(),
+        reviewedBy: req.user.id,
+      },
+    });
 
-    await submission.save();
-
-    res.json({ success: true, message: `Submission marked as ${status}`, data: submission });
+    res.json({ success: true, message: `Submission marked as ${status}`, data: updatedSubmission });
 
     const { createNotification } = require("../services/notificationService");
     const title = status === "approved" ? "Homework Approved" : "Homework Revision Required";
     createNotification({
       recipientId: submission.studentId,
-      senderId: req.user._id,
+      senderId: req.user.id,
       type: "homework_reviewed",
       title,
-      message: `Your homework '${submission.homeworkId.title}' has been reviewed: ${title}`,
-      relatedId: submission._id,
-      relatedModel: "HomeworkSubmission"
+      message: `Your homework '${submission.homework.title}' has been reviewed: ${title}`,
+      relatedId: submission.id,
+      relatedModel: "HomeworkSubmission",
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -151,13 +189,18 @@ const reviewSubmission = async (req, res) => {
 // @access  Private (Student only)
 const getStudentHistory = async (req, res) => {
   try {
-    const submissions = await HomeworkSubmission.find({ studentId: req.user._id })
-      .populate({
-        path: "homeworkId",
-        populate: { path: "subjectId", select: "name" }
-      })
-      .sort({ submittedAt: -1 });
-    res.json({ success: true, data: submissions });
+    const submissions = await prisma.homeworkSubmission.findMany({
+      where: { studentId: req.user.id },
+      include: {
+        homework: {
+          include: {
+            subject: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { submittedAt: "desc" },
+    });
+    res.json({ success: true, data: submissions.map(formatSubmission) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -168,26 +211,31 @@ const getStudentHistory = async (req, res) => {
 // @access  Private
 const getSubmissionById = async (req, res) => {
   try {
-    const submission = await HomeworkSubmission.findById(req.params.submissionId)
-      .populate("studentId", "name email")
-      .populate({
-        path: "homeworkId",
-        populate: { path: "classId" }
-      });
-      
+    const submission = await prisma.homeworkSubmission.findUnique({
+      where: { id: req.params.submissionId },
+      include: {
+        student: { select: { id: true, name: true, email: true } },
+        homework: {
+          include: {
+            class: true,
+          },
+        },
+      },
+    });
+
     if (!submission) {
       return res.status(404).json({ success: false, message: "Submission not found" });
     }
 
     // Role check
-    if (req.user.role === "teacher" && submission.homeworkId.teacherId.toString() !== req.user._id.toString()) {
+    if (req.user.role === "teacher" && submission.homework.teacherId !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
-    if (req.user.role === "student" && submission.studentId._id.toString() !== req.user._id.toString()) {
+    if (req.user.role === "student" && submission.student.id !== req.user.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    res.json({ success: true, data: submission });
+    res.json({ success: true, data: formatSubmission(submission) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -198,21 +246,21 @@ const getSubmissionById = async (req, res) => {
 // @access  Private (Teacher only)
 const getTeacherApprovals = async (req, res) => {
   try {
-    const homeworks = await Homework.find({ teacherId: req.user._id }).select('_id');
-    const homeworkIds = homeworks.map(hw => hw._id);
+    const submissions = await prisma.homeworkSubmission.findMany({
+      where: { homework: { teacherId: req.user.id } },
+      include: {
+        student: { select: { id: true, name: true } },
+        homework: {
+          include: {
+            class: { select: { id: true, standard: true, section: true, className: true } },
+            subject: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { submittedAt: "desc" },
+    });
 
-    const submissions = await HomeworkSubmission.find({ homeworkId: { $in: homeworkIds } })
-      .populate("studentId", "name")
-      .populate({
-        path: "homeworkId",
-        populate: [
-          { path: "classId", select: "standard section className" },
-          { path: "subjectId", select: "name" }
-        ]
-      })
-      .sort({ submittedAt: -1 });
-
-    res.json({ success: true, data: submissions });
+    res.json({ success: true, data: submissions.map(formatSubmission) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

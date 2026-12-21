@@ -1,17 +1,28 @@
-const Resource = require('../models/Resource');
-const Class = require('../models/Class');
+const { prisma } = require('../config/prisma');
 
 exports.getStudentResources = async (req, res) => {
   try {
-    const studentClass = await Class.findOne({ students: req.user._id });
+    const studentClass = await prisma.class.findFirst({
+      where: { students: { some: { id: req.user.id } } },
+    });
     if (!studentClass) return res.json({ success: true, data: [] });
-    
-    const resources = await Resource.find({ classId: studentClass._id })
-      .populate('subjectId', 'name')
-      .populate('teacherId', 'name')
-      .sort({ createdAt: -1 });
-      
-    res.json({ success: true, data: resources });
+
+    const resources = await prisma.resource.findMany({
+      where: { classId: studentClass.id },
+      include: {
+        subject: { select: { id: true, name: true } },
+        teacher: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const formatted = resources.map(({ subject, teacher, ...rest }) => ({
+      ...rest,
+      subjectId: subject,
+      teacherId: teacher,
+    }));
+
+    res.json({ success: true, data: formatted });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
